@@ -5,6 +5,7 @@ declare( strict_types = 1 );
 namespace Test\Parsoid;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\SelectiveUpdateData;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Mocks\MockDataAccess;
@@ -12,8 +13,8 @@ use Wikimedia\Parsoid\Mocks\MockPageConfig;
 use Wikimedia\Parsoid\Mocks\MockPageContent;
 use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Parsoid;
+use Wikimedia\Parsoid\Utils\ContentUtils;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 
 /**
@@ -186,7 +187,7 @@ class RegressionSpecsTest extends TestCase {
 		$description = "Regression Specs: should not wrap templatestyles style tags in p-wrappers";
 		$wt = "<templatestyles src='Template:Quote/styles.css'/><div>foo</div>";
 		$docBody = $this->parseWT( $wt );
-		$node = DOMCompat::nodeName( $docBody->firstChild );
+		$node = DOMUtils::nodeName( $docBody->firstChild );
 
 		$this->assertEquals( "style", $node, $description );
 	}
@@ -202,10 +203,10 @@ class RegressionSpecsTest extends TestCase {
 			'[[File:Thumb.png|thumb|250px]]';
 		$docBody = $this->parseWT( $wt );
 
-		$node = DOMCompat::nodeName( $docBody->firstChild );
+		$node = DOMUtils::nodeName( $docBody->firstChild );
 		$this->assertEquals( "p", $node, $description );
 
-		$node = DOMCompat::nodeName( DiffDOMUtils::nextNonSepSibling( $docBody->firstChild ) );
+		$node = DOMUtils::nodeName( DiffDOMUtils::nextNonSepSibling( $docBody->firstChild ) );
 		$this->assertEquals( "figure", $node, $description );
 	}
 
@@ -223,10 +224,10 @@ class RegressionSpecsTest extends TestCase {
 		$docBody = $this->parseWT( $wt );
 
 		$firstStyle = $docBody->firstChild->firstChild;
-		$this->assertEquals( "style", DOMCompat::nodeName( $firstStyle ), $description );
+		$this->assertEquals( "style", DOMUtils::nodeName( $firstStyle ), $description );
 
 		$secondStyle = $firstStyle->nextSibling->nextSibling->nextSibling;
-		$this->assertEquals( "link", DOMCompat::nodeName( $secondStyle ), $description );
+		$this->assertEquals( "link", DOMUtils::nodeName( $secondStyle ), $description );
 
 		$this->assertEquals( "mw-deduplicated-inline-style",
 			DOMCompat::getAttribute( $secondStyle, 'rel' ), $description );
@@ -285,7 +286,7 @@ EOT;
 	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Processors\WrapSectionsState
 	 */
 	public function testTocEdgeCases(): void {
-		// For the test below,
+		// For the next two tests below,
 		// - Synthetic meta should get an about id
 		//   matching the surrounding template
 		// - Synthetic section shoult not get an about id
@@ -316,6 +317,31 @@ EOT;
 		$this->assertSame( $about, DOMCompat::getAttribute( $syntheticSection->nextSibling->firstChild, 'about' ) ); // <h1>
 		$this->assertNull( DOMCompat::getAttribute( $syntheticSection, 'about' ) );
 
+		$wt = <<<EOT
+{{1x|1=
+foo
+=1=
+a
+
+=2=
+b
+
+==2.1==
+c
+
+==2.2==
+d
+}}
+EOT;
+		$docBody = $this->parseWT( $wt, [], true );
+		$syntheticMeta = DOMCompat::querySelector( $docBody, 'meta[property=mw:PageProp/toc]' );
+		$about = DOMCompat::getAttribute( $syntheticMeta, 'about' );
+		$this->assertNotNull( $about );
+
+		ContentUtils::stripSectionWrappers( $docBody );
+		$this->assertSame( DOMCompat::getAttribute( $syntheticMeta->previousSibling, 'about' ), $about );
+		$this->assertSame( DOMCompat::getAttribute( $syntheticMeta->nextSibling, 'about' ), $about );
+
 		// For the test below,
 		// - Synthetic meta and synthetic section should not get an about id
 		// - The synthetic section should be nested in a <div> tag
@@ -339,8 +365,66 @@ EOT;
 
 		$syntheticSection = $syntheticMeta->parentNode;
 		$this->assertSame( '-2', DOMCompat::getAttribute( $syntheticSection, 'data-mw-section-id' ) );
-		$this->assertSame( 'div', DOMCompat::nodeName( $syntheticSection->parentNode ) );
+		$this->assertSame( 'div', DOMUtils::nodeName( $syntheticSection->parentNode ) );
 		$this->assertNull( DOMCompat::getAttribute( $syntheticSection, 'about' ) );
 	}
 
+	/**
+	 * @covers \Wikimedia\Parsoid\Wt2Html\TT\TemplateHandler
+	 */
+	public function testLoop(): void {
+		$description = "123";
+		$wt = <<<EOT
+Meh {{loop}}
+EOT;
+		$docBody = $this->parseWT( $wt );
+		$this->assertEquals( 'Meh meh{{loop}}', $docBody->textContent );
+	}
+
+	/**
+	 * @covers \Wikimedia\Parsoid\Wt2Html\XHtmlSerializer
+	 */
+	public function testMath(): void {
+		$description = "Math";
+		$wt = <<<EOT
+		<math>x</math>
+EOT;
+		$siteConfig = new MockSiteConfig( [] );
+		$dataAccess = new MockDataAccess( $siteConfig, [] );
+		$parsoid = new Parsoid( $siteConfig, $dataAccess );
+
+		$content = new MockPageContent( [ 'main' => $wt ] );
+		$pageConfig = new MockPageConfig( $siteConfig, [], $content );
+		$html = $parsoid->wikitext2html( $pageConfig, [] );
+
+		$this->assertStringNotContainsString( '<default:math', $html );
+		$this->assertStringContainsString( '<math ', $html );
+	}
+
+	/**
+	 * Ensure that DOMRangeBuilder doesn't span-wrap style tags in
+	 * fosterable positions because <style> tags aren't fosterable
+	 * but span tags are!
+	 *
+	 * @covers \Wikimedia\Parsoid\Wt2Html\DOM\Processors\DOMRangeBuilder
+	 */
+	public function testSkipWrappingStyleTagsInFosterablePosition(): void {
+		$description = "Regression Specs: should not split p-wrappers around templatestyles";
+		$wt = "{{1x|\n" .
+			"{{{!}}\n\n" .
+			"<templatestyles src='Template:Quote/styles.css' />\n\n" .
+			"{{!}}}" .
+			"foo" .
+			"}}";
+		$docBody = $this->parseWT( $wt );
+
+		// If table content is fostered out of the table, about continuity
+		// will be broken and the assertion will fail.
+		$node = $docBody->firstChild;
+		$about = DOMCompat::getAttribute( $node, 'about' );
+		while ( $node !== null ) {
+			$this->assertSame( $about, DOMCompat::getAttribute( $node, 'about' ) );
+			$node = $node->nextSibling;
+		}
+	}
 }

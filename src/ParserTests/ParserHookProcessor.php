@@ -4,12 +4,13 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\ParserTests;
 
 use stdClass;
+use Wikimedia\Parsoid\Core\DOMCompat;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Ext\DOMDataUtils;
 use Wikimedia\Parsoid\Ext\DOMProcessor as ExtDOMProcessor;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\WTUtils;
 
@@ -24,17 +25,14 @@ class ParserHookProcessor extends ExtDOMProcessor {
 		if ( $node instanceof Element ) {
 			if ( DOMUtils::hasTypeOf( $node, 'mw:Extension/statictag' ) ) {
 				$dataMw = DOMDataUtils::getDataMw( $node );
-				// T367616: ->attrs-> should be renamed to extAttrs
-				if ( ( $dataMw->attrs->action ?? null ) === 'flush' ) {
+				if ( $dataMw->getExtAttrib( 'action' ) === 'flush' ) {
 					$node->appendChild( $node->ownerDocument->createTextNode( $obj->buf ) );
 					$obj->buf = '';
 				} else {
 					$obj->buf .= $dataMw->body->extsrc;
 				}
 			} elseif ( WTUtils::isSealedFragmentOfType( $node, 'sealtag' ) ) {
-				$dp = DOMDataUtils::getDataParsoid( $node );
-				$contentId = $dp->html;
-				$content = $extApi->getContentDOM( $contentId );
+				$content = WTUtils::getDOMFragmentContents( $node, clearAfter: true );
 				$span = $content->firstChild;
 
 				// In case it's templated
@@ -49,7 +47,6 @@ class ParserHookProcessor extends ExtDOMProcessor {
 				DOMUtils::addTypeOf( $span, 'mw:Extension/sealtag' );
 
 				$node->parentNode->replaceChild( $span, $node );
-				$extApi->clearContentDOM( $contentId );
 			}
 			$extApi->processAttributeEmbeddedDom(
 				$node, function ( $domFragment ) use ( $extApi ) {
@@ -64,13 +61,13 @@ class ParserHookProcessor extends ExtDOMProcessor {
 	 * @inheritDoc
 	 */
 	public function wtPostprocess(
-		ParsoidExtensionAPI $extApi, Node $node, array $options
+		ParsoidExtensionAPI $extApi, DocumentFragment|Element $root, array $options
 	): void {
 		// Pass an object since we want the data to be carried around across
 		// nodes in the DOM. Passing an array won't work since visitDOM doesn't
 		// use a reference on its end. Maybe we could fix that separately.
 		DOMUtils::visitDOM(
-			$node,
+			$root,
 			[ $this, 'staticTagPostProcessor' ],
 			$extApi,
 			(object)[ 'buf' => '' ]

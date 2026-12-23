@@ -4,49 +4,64 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html\TT;
 
 use Wikimedia\Parsoid\NodeData\DataParsoid;
+use Wikimedia\Parsoid\Tokens\CompoundTk;
 use Wikimedia\Parsoid\Tokens\EndTagTk;
 use Wikimedia\Parsoid\Tokens\EOFTk;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
-use Wikimedia\Parsoid\Tokens\TagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
+use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
 /**
- * OnlyInclude sadly forces synchronous template processing, as it needs to
- * hold onto all tokens in case an onlyinclude block is encountered later.
- * This can fortunately be worked around by caching the tokens after
- * onlyinclude processing (which is a good idea anyway).
+ * OnlyInclude needs to buffer tokens in case an onlyinclude block is encountered later.
  */
-class OnlyInclude extends TokenHandler {
-	/** @var array */
-	private $accum = [];
+class OnlyInclude extends UniversalTokenHandler {
+	private array $accum = [];
+	private bool $inOnlyInclude = false;
+	private bool $foundOnlyInclude = false;
+	private bool $enabled = true;
 
-	/** @var bool */
-	private $inOnlyInclude = false;
-
-	/** @var bool */
-	private $foundOnlyInclude = false;
-
-	/**
-	 * @inheritDoc
-	 */
-	public function onAny( $token ): ?TokenHandlerResult {
-		return !empty( $this->options['inTemplate'] ) ?
-			$this->onAnyInclude( $token ) : null;
+	public function __construct( TokenHandlerPipeline $manager, array $options ) {
+		parent::__construct( $manager, $options );
+		$this->resetState( $options );
 	}
 
 	/**
-	 * @param Token|array $token
-	 * @return TokenHandlerResult|null
+	 * Resets any internal state for this token handler.
+	 *
+	 * @param array $options
 	 */
-	private function onAnyInclude( $token ): ?TokenHandlerResult {
+	public function resetState( array $options ): void {
+		parent::resetState( $options );
+		$this->inOnlyInclude = false;
+		$this->foundOnlyInclude = false;
+		$this->enabled = $this->options['inTemplate'] &&
+			$this->env->nativeTemplateExpansionEnabled();
+	}
+
+	/** @inheritDoc */
+	public function onCompoundTk( CompoundTk $ctk, TokenHandler $tokensHandler ): ?array {
+		return $this->enabled ? $this->onAnyInclude( $ctk ) : null;
+	}
+
+	/** @inheritDoc */
+	public function onAny( $token ): ?array {
+		return $this->enabled ? $this->onAnyInclude( $token ) : null;
+	}
+
+	/**
+	 * @param Token|string $token
+	 * @return ?array<string|Token>
+	 */
+	private function onAnyInclude( $token ): ?array {
 		if ( $token instanceof EOFTk ) {
 			$this->inOnlyInclude = false;
 			if ( count( $this->accum ) && !$this->foundOnlyInclude ) {
 				$res = $this->accum;
 				$res[] = $token;
 				$this->accum = [];
-				return new TokenHandlerResult( $res );
+				return $res;
 			} else {
 				$this->foundOnlyInclude = false;
 				$this->accum = [];
@@ -54,11 +69,7 @@ class OnlyInclude extends TokenHandler {
 			}
 		}
 
-		$isTag = $token instanceof TagTk ||
-			$token instanceof EndTagTk ||
-			$token instanceof SelfclosingTagTk;
-
-		if ( $isTag && $token->getName() === 'onlyinclude' ) {
+		if ( $token instanceof XMLTagTk && $token->getName() === 'onlyinclude' ) {
 			// FIXME: This doesn't seem to consider self-closing tags
 			// or close really
 			if ( !$this->inOnlyInclude ) {
@@ -76,7 +87,7 @@ class OnlyInclude extends TokenHandler {
 			$dp = new DataParsoid;
 			$dp->tsr = $token->dataParsoid->tsr;
 			$dp->src = $dp->tsr->substr(
-				$this->manager->getFrame()->getSrcText()
+				$this->manager->getFrame()->getSource()
 			);
 
 			// FIXME: Just drop these, we're inTemplate
@@ -84,13 +95,13 @@ class OnlyInclude extends TokenHandler {
 				'meta', [ new KV( 'typeof', $tagName ) ], $dp
 			);
 
-			return new TokenHandlerResult( [ $meta ] );
+			return [ $meta ];
 		} else {
 			if ( $this->inOnlyInclude ) {
 				return null;
 			} else {
 				$this->accum[] = $token;
-				return new TokenHandlerResult( [] );
+				return [];
 			}
 		}
 	}

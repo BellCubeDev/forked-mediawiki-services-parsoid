@@ -1,0 +1,22 @@
+name: Standalone PHP
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set Up PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: curl, dom, intl, mbstring, xml
+          coverage: none
+          tools: composer:v2
+      - run: php --version
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer check-platform-reqs
+      - run: bash bin/papyrus-smoke.sh
+      - run: composer phpunit

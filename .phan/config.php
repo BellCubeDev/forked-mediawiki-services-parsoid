@@ -1,17 +1,13 @@
 <?php
-// phpcs:disable Generic.Files.LineLength.TooLong
+declare( strict_types = 1 );
 
 # In order to test in standalone mode, use --config-file=.phan/standalone.php
 # In integrated mode ($STANDALONE is false), you should be sure MW_INSTALL_DIR
 # is set in your environment and points to an up-to-date copy of mediawiki-core
 $STANDALONE = isset( $GLOBALS['ParsoidPhanStandalone'] );
 
-$root = realpath( __DIR__ . DIRECTORY_SEPARATOR . '..' );
-$hasLangConv = is_dir( "{$root}/vendor/wikimedia/langconv" );
-
 if ( $STANDALONE ) {
 	$cfg = require __DIR__ . '/../vendor/mediawiki/mediawiki-phan-config/src/config-library.php';
-	$cfg['target_php_version'] = '8.1';
 
 	$cfg['directory_list'] = [
 		# not the extension directory, it requires MW (ie, "not standalone")
@@ -46,22 +42,9 @@ if ( $STANDALONE ) {
 		'vendor/wikimedia/object-factory',
 		'vendor/wikimedia/idle-dom',
 	] );
-
-	if ( $hasLangConv ) {
-		# prefer our local wikimedia/langconv
-		$cfg['directory_list'][] = 'vendor/wikimedia/langconv';
-	} elseif ( is_dir( "{$VP}/vendor/wikimedia/langconv" ) ) {
-		$hasLangConv = true;
-	}
 }
 
-$cfg['minimum_target_php_version'] = '7.4';
-
-// If the optional wikimedia/langconv package isn't installed, ignore files
-// which require it.
-if ( !$hasLangConv ) {
-	$cfg['exclude_analysis_directory_list'][] = 'src/Language/';
-}
+$cfg['minimum_target_php_version'] = '8.2';
 
 $cfg['enable_class_alias_support'] = true; // should be on by default: T224704
 
@@ -112,13 +95,12 @@ if ( $STANDALONE ) {
 	] as $d ) {
 		wfCollectPhpFiles( "{$VP}/vendor/{$d}", $cfg['exclude_file_list'] );
 	}
-	// Prefer our local copy of langconv
-	if ( is_dir( "{$root}/vendor/wikimedia/langconv" ) ) {
-		wfCollectPhpFiles( "{$VP}/vendor/wikimedia/langconv", $cfg['exclude_file_list'] );
-	}
 }
 wfCollectPhpFiles( "vendor/composer/composer", $cfg['exclude_file_list'] );
 wfCollectPhpFiles( "vendor/php-parallel-lint/php-parallel-lint", $cfg['exclude_file_list'] );
+# Libraries with stubs which make phan unhappy
+# (Id0196efe83ea8ee8a35041da27bc87fd57070ed4)
+wfCollectPhpFiles( 'vendor/marc-mabe/php-enum/stubs', $cfg['exclude_file_list'] );
 
 // Exclude src/DOM in favour of .phan/stubs/DomImpl.php
 wfCollectPhpFiles( 'src/DOM', $cfg['exclude_file_list'] );
@@ -136,11 +118,20 @@ $cfg['suppress_issue_types'] = array_filter( $cfg['suppress_issue_types'], stati
 $cfg['exclude_file_list'][] = "src/Wt2Html/Grammar.php";
 $cfg['exclude_file_list'][] = "src/Wt2Html/TracingGrammar.php";
 $cfg['exclude_file_list'][] = "src/ParserTests/Grammar.php";
+// Exclude aliases
+$cfg['exclude_file_list'][] = "src/Wt2Html/XMLSerializer.php";
+$cfg['exclude_file_list'][] = "src/Core/PageBundle.php";
+$cfg['exclude_file_list'][] = "src/Tokens/SourceRange.php";
+$cfg['exclude_file_list'][] = "src/Utils/DOMCompat.php";
+$cfg['exclude_file_list'][] = "src/Utils/DOMCompat/TokenList.php";
 
 // FIXME: Temporary?
 $cfg['suppress_issue_types'][] = 'PhanTypeArraySuspiciousNullable';
 $cfg['suppress_issue_types'][] = 'PhanTypePossiblyInvalidDimOffset';
-$cfg['suppress_issue_types'][] = 'MediaWikiNoEmptyIfDefined';
+$cfg['suppress_issue_types'][] = 'PhanUnusedPrivateMethodParameter';
+$cfg['suppress_issue_types'][] = 'PhanThrowTypeAbsent';
+$cfg['suppress_issue_types'][] = 'PhanCompatibleTrailingCommaParameterList';
+$cfg['suppress_issue_types'][] = 'PhanInvalidFQSENInCallable';
 
 // This is too spammy for now. TODO enable
 $cfg['null_casts_as_any_type'] = true;

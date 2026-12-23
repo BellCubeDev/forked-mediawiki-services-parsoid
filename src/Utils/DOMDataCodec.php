@@ -5,16 +5,17 @@ namespace Wikimedia\Parsoid\Utils;
 
 use Wikimedia\JsonCodec\JsonClassCodec;
 use Wikimedia\JsonCodec\JsonCodec;
+use Wikimedia\Parsoid\Config\SiteConfig;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\DOM\Element;
+use Wikimedia\Parsoid\Wt2Html\XHtmlSerializer;
 
 /**
  * Customized subclass of JsonCodec for serialization of rich attributes.
  */
 class DOMDataCodec extends JsonCodec {
-	public Document $ownerDoc;
-	public array $options = [];
 	private ?array $fragmentIndex = null;
 
 	public function setOptions( array $options ): array {
@@ -27,6 +28,9 @@ class DOMDataCodec extends JsonCodec {
 		return $count === 0 ? $base : "$base-$count";
 	}
 
+	/**
+	 * @return list{string, int}
+	 */
 	private static function splitTID( string $tid ): array {
 		[ $base, $count ] = array_pad( explode( '-', $tid, 2 ), 2, '0' );
 		return [ $base, intval( $count ) ];
@@ -93,7 +97,7 @@ class DOMDataCodec extends JsonCodec {
 
 	/**
 	 * Return an appropriate default value for objects of the given type.
-	 * @phan-template T
+	 * @template T
 	 * @param class-string<T> $className
 	 * @return T
 	 */
@@ -112,13 +116,19 @@ class DOMDataCodec extends JsonCodec {
 	/**
 	 * Create a new DOMDataCodec.
 	 * @param Document $ownerDoc
+	 * @param SiteConfig $siteConfig
 	 * @param array $options
 	 */
-	public function __construct( Document $ownerDoc, array $options ) {
+	public function __construct(
+		public readonly Document $ownerDoc,
+		public readonly SiteConfig $siteConfig,
+		public array $options
+	) {
 		parent::__construct();
-		$this->ownerDoc = $ownerDoc;
-		$this->options = $options;
+		// Add abbreviations from SiteConfig
+		$siteConfig->registerAttributesInCodec( $this );
 		// Add codec for DocumentFragment
+		/** @implements JsonClassCodec<DocumentFragment> */
 		$this->addCodecFor( DocumentFragment::class, new class( $this ) implements JsonClassCodec {
 			private DOMDataCodec $codec;
 
@@ -150,10 +160,12 @@ class DOMDataCodec extends JsonCodec {
 				// Store rich attributes in the document fragment
 				// before serializing it; this should share this codec
 				// and so the fragment bank numbering won't conflict.
-				DOMDataUtils::visitAndStoreDataAttribs(
-					$df, $this->codec->options
-				);
 				if ( $this->codec->options['useFragmentBank'] ?? false ) {
+					// In theory we could wait to visit-and-store until the
+					// ownerDoc is serialized.
+					DOMDataUtils::visitAndStoreDataAttribs(
+						$df, $this->codec->options
+					);
 					$t = $this->codec->ownerDoc->createElement( 'template' );
 					DOMUtils::migrateChildrenBetweenDocs( $df, DOMCompat::getTemplateElementContent( $t ) );
 					DOMCompat::getHead( $this->codec->ownerDoc )->appendChild( $t );
@@ -168,7 +180,15 @@ class DOMDataCodec extends JsonCodec {
 					$tidBase = base64_encode( substr( $hash, 0, 6 ) );
 					$tid = $this->codec->setUniqueTID( $tidBase, $t );
 					return [ '_t' => $tid ];
+				} elseif ( $this->codec->options['noSideEffects'] ?? false ) {
+					return [ '_h' => XHtmlSerializer::serialize( $df, [
+						'innerXML' => true,
+						'noSideEffects' => true,
+					] )['html'] ];
 				} else {
+					DOMDataUtils::visitAndStoreDataAttribs(
+						$df, $this->codec->options
+					);
 					return [ '_h' => DOMUtils::getFragmentInnerHTML( $df ) ];
 				}
 			}
@@ -183,8 +203,7 @@ class DOMDataCodec extends JsonCodec {
 				} else {
 					DOMUtils::setFragmentInnerHTML( $df, $json['_h'] );
 				}
-				DOMDataUtils::visitAndLoadDataAttribs( $df, $this->codec->options );
-				return $df; // @phan-suppress-current-line PhanTypeMismatchReturn
+				return $df;
 			}
 
 			/** @inheritDoc */

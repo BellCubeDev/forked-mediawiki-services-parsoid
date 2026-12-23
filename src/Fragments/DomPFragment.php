@@ -4,10 +4,10 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Fragments;
 
 use Wikimedia\Assert\Assert;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\DOM\DocumentFragment;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 
 /**
@@ -71,9 +71,9 @@ class DomPFragment extends PFragment {
 	}
 
 	/** @inheritDoc */
-	public function asDom( ParsoidExtensionAPI $ext, bool $release = false ): DocumentFragment {
+	public function asDom( ParsoidExtensionAPI $extApi, bool $release = false ): DocumentFragment {
 		Assert::invariant(
-			$ext->getTopLevelDoc() === $this->value->ownerDocument,
+			$extApi->getTopLevelDoc() === $this->value->ownerDocument,
 			"All fragments should belong to the Parsoid top level doc"
 		);
 		$df = $this->value;
@@ -87,12 +87,12 @@ class DomPFragment extends PFragment {
 	}
 
 	/** @inheritDoc */
-	public function asHtmlString( ParsoidExtensionAPI $ext ): string {
+	public function asHtmlString( ParsoidExtensionAPI $extApi ): string {
 		Assert::invariant(
-			$ext->getTopLevelDoc() === $this->value->ownerDocument,
+			$extApi->getTopLevelDoc() === $this->value->ownerDocument,
 			"All fragments should belong to the Parsoid top level doc"
 		);
-		return $ext->domToHtml( $this->value, true, false );
+		return $extApi->domToHtml( $this->value, true, false );
 	}
 
 	/**

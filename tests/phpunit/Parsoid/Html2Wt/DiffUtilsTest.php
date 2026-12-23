@@ -1,8 +1,10 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Html2Wt;
 
 use PHPUnit\Framework\TestCase;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\Html2Wt\DiffMarkers;
@@ -10,7 +12,6 @@ use Wikimedia\Parsoid\Html2Wt\DiffUtils;
 use Wikimedia\Parsoid\Html2Wt\DOMDiff;
 use Wikimedia\Parsoid\Mocks\MockEnv;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 
 /**
@@ -210,8 +211,12 @@ class DiffUtilsTest extends TestCase {
 	private function parseAndDiff( string $html1, string $html2 ): Element {
 		$mockEnv = new MockEnv( [] );
 
-		$doc1 = ContentUtils::createAndLoadDocument( $html1 );
-		$doc2 = ContentUtils::createAndLoadDocument( $html2 );
+		$doc1 = ContentUtils::createAndLoadDocument(
+			$html1, siteConfig: $mockEnv->getSiteConfig()
+		);
+		$doc2 = ContentUtils::createAndLoadDocument(
+			$html2, siteConfig: $mockEnv->getSiteConfig()
+		);
 
 		$body1 = DOMCompat::getBody( $doc1 );
 		$body2 = DOMCompat::getBody( $doc2 );
@@ -232,10 +237,14 @@ class DiffUtilsTest extends TestCase {
 		return $nodes[0];
 	}
 
+	/**
+	 * @param Element $node
+	 * @param list<DiffMarkers> $markers
+	 */
 	private function checkMarkers( Element $node, array $markers ): void {
 		$dpd = DOMDataUtils::getDataParsoidDiff( $node );
 		$diff = $dpd ? $dpd->toJsonArray()['diff'] : [];
-		$this->assertEqualsCanonicalizing( $markers, $diff );
+		$this->assertEqualsCanonicalizing( array_column( $markers, 'value' ), $diff );
 	}
 
 }

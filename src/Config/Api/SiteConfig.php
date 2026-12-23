@@ -4,12 +4,9 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Config\Api;
 
-use Liuggio\StatsdClient\Factory\StatsdDataFactoryInterface;
 use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\Parsoid\Config\SiteConfig as ISiteConfig;
-use Wikimedia\Parsoid\Config\StubMetadataCollector;
-use Wikimedia\Parsoid\Core\ContentMetadataCollector;
-use Wikimedia\Parsoid\DOM\Document;
+use Wikimedia\Parsoid\Core\LinkTarget;
 use Wikimedia\Parsoid\Mocks\MockMetrics;
 use Wikimedia\Parsoid\Utils\ConfigUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -44,9 +41,6 @@ class SiteConfig extends ISiteConfig {
 
 	/** @var string */
 	private $savedRedirectRegexp;
-
-	/** @var string */
-	private $savedBswRegexp;
 
 	/** @var array<int,string> */
 	protected $nsNames = [];
@@ -88,6 +82,9 @@ class SiteConfig extends ISiteConfig {
 	private $apiVariables;
 
 	/** @var array|null */
+	private $apiDoubleUnderscores;
+
+	/** @var array|null */
 	private $apiFunctionHooks;
 
 	/** @var array|null */
@@ -105,8 +102,11 @@ class SiteConfig extends ISiteConfig {
 	private bool $featureDetectionDone = false;
 	private bool $hasVideoInfo = false;
 
-	/** If set, generate experimental Parsoid HTML v3 parser function output */
+	/** If set, generate Parsoid v3 parser function output for all parser functions */
 	private bool $v3pf;
+
+	/** @var ?MockMetrics */
+	private $metrics;
 
 	/** @var string[] Base parameters for a siteinfo query */
 	public const SITE_CONFIG_QUERY_PARAMS = [
@@ -114,7 +114,7 @@ class SiteConfig extends ISiteConfig {
 		'meta' => 'siteinfo',
 		'siprop' => 'general|protocols|namespaces|namespacealiases|magicwords|interwikimap|'
 			. 'languagevariants|defaultoptions|specialpagealiases|extensiontags|'
-			. 'functionhooks|variables',
+			. 'functionhooks|variables|doubleunderscores',
 	];
 
 	public function __construct( ApiHelper $api, array $opts ) {
@@ -143,9 +143,10 @@ class SiteConfig extends ISiteConfig {
 		}
 
 		$this->v3pf = $opts['v3pf'] ?? false;
+		$this->metrics ??= new MockMetrics();
 	}
 
-	protected function reset() {
+	protected function reset(): void {
 		$this->siteData = null;
 		$this->baseUri = null;
 		$this->relativeLinkPrefix = null;
@@ -236,6 +237,13 @@ class SiteConfig extends ISiteConfig {
 		$this->widthOption = $data['general']['thumblimits'][$data['defaultoptions']['thumbsize']];
 		$this->protocols = $data['protocols'];
 		$this->apiVariables = $data['variables'];
+		$this->apiDoubleUnderscores = $data['doubleunderscores'] ?? [
+			// default list of behavior switches, for MW < 1.45
+			'notoc', 'nogallery', 'forcetoc', 'toc', 'noeditsection',
+			'newsectionlink', 'nonewsectionlink', 'hiddencat',
+			'index', 'noindex', 'staticredirect', 'notitleconvert',
+			'nocontentconvert', 'disambiguation',
+		];
 		$this->apiFunctionHooks = PHPUtils::makeSet( $data['functionhooks'] );
 
 		// Process namespace data from API
@@ -252,7 +260,6 @@ class SiteConfig extends ISiteConfig {
 		}
 
 		// Process magic word data from API
-		$bsws = [];
 		$this->paramMWs = [];
 		$this->allMWs = [];
 
@@ -275,11 +282,7 @@ class SiteConfig extends ISiteConfig {
 			$allMWs = [];
 			foreach ( $mw['aliases'] as $alias ) {
 				$this->apiMagicWords[$mwName][] = $alias;
-				// Aliases for double underscore mws include the underscores
-				if ( substr( $alias, 0, 2 ) === '__' && substr( $alias, -2 ) === '__' ) {
-					$bsws[$cs][] = preg_quote( substr( $alias, 2, -2 ), '@' );
-				}
-				if ( strpos( $alias, '$1' ) !== false ) {
+				if ( str_contains( $alias, '$1' ) ) {
 					$pmws[$cs][] = strtr( preg_quote( $alias, '/' ), [ '\\$1' => "(.*?)" ] );
 				}
 				$allMWs[$cs][] = preg_quote( $alias, '/' );
@@ -290,8 +293,6 @@ class SiteConfig extends ISiteConfig {
 			}
 			$this->allMWs[$mwName] = '/^(?:' . $this->combineRegexArrays( $allMWs ) . ')$/D';
 		}
-
-		$bswRegexp = $this->combineRegexArrays( $bsws );
 
 		// Parse interwiki map data from the API
 		$this->interwikiMap = ConfigUtils::computeInterwikiMap( $data['interwikimap'] );
@@ -337,7 +338,7 @@ class SiteConfig extends ISiteConfig {
 		}
 
 		$redirect = '(?i:\#REDIRECT)';
-		$quote = static function ( $s ) {
+		$quote = static function ( string $s ): string {
 			$q = preg_quote( $s, '@' );
 			# Note that PHP < 7.3 doesn't escape # in preg_quote.  That means
 			# that the $redirect regexp will fail if used with the `x` flag.
@@ -366,7 +367,6 @@ class SiteConfig extends ISiteConfig {
 
 		$this->savedCategoryRegexp = "@{$category}@";
 		$this->savedRedirectRegexp = "@{$redirect}@";
-		$this->savedBswRegexp = "@{$bswRegexp}@";
 	}
 
 	public function galleryOptions(): array {
@@ -387,7 +387,7 @@ class SiteConfig extends ISiteConfig {
 
 		$url = $this->siteData['server'] . $this->siteData['articlepath'];
 
-		if ( substr( $url, -2 ) !== '$1' ) {
+		if ( !str_ends_with( $url, '$1' ) ) {
 			throw new \UnexpectedValueException( "Article path '$url' does not have '$1' at the end" );
 		}
 		$url = substr( $url, 0, -2 );
@@ -531,25 +531,14 @@ class SiteConfig extends ISiteConfig {
 	/** @inheritDoc */
 	public function getMWConfigValue( string $key ) {
 		$this->loadSiteData();
-		switch ( $key ) {
-			// Hardcoded values for these 2 keys
-			case 'CiteResponsiveReferences':
-				return $this->siteData['citeresponsivereferences'] ?? false;
-
-			case 'CiteResponsiveReferencesThreshold':
-				return 10;
-
-			case 'ParsoidFragmentInput':
-				return false;
-
-			case 'ParsoidExperimentalParserFunctionOutput':
-				return $this->v3pf;
-
+		return match ( $key ) {
+			'CiteResponsiveReferences' => $this->siteData['citeresponsivereferences'] ?? false,
+			'CiteResponsiveReferencesThreshold' => 10,
+			'ParsoidExperimentalParserFunctionOutput' => $this->v3pf,
 			// We can add more hardcoded keys based on testing needs
 			// but null is the default for keys unsupported in this mode.
-			default:
-				return null;
-		}
+			default => null
+		};
 	}
 
 	public function rtl(): bool {
@@ -578,35 +567,6 @@ class SiteConfig extends ISiteConfig {
 		return $this->siteData['server'];
 	}
 
-	/**
-	 * @inheritDoc
-	 */
-	public function exportMetadataToHeadBcp47(
-		Document $document,
-		ContentMetadataCollector $metadata,
-		string $defaultTitle,
-		Bcp47Code $lang
-	): void {
-		'@phan-var StubMetadataCollector $metadata'; // @var StubMetadataCollector $metadata
-		$moduleLoadURI = $this->server() . $this->scriptpath() . '/load.php';
-		// Parsoid/JS always made this protocol-relative, so match
-		// that (for now at least)
-		$moduleLoadURI = preg_replace( '#^https?://#', '//', $moduleLoadURI );
-		// Look for a displaytitle.
-		$displayTitle = $metadata->getPageProperty( 'displaytitle' ) ??
-			// Use the default title, properly escaped
-			Utils::escapeHtml( $defaultTitle );
-		$this->exportMetadataHelper(
-			$document,
-			$moduleLoadURI,
-			$metadata->getModules(),
-			$metadata->getModuleStyles(),
-			$metadata->getJsConfigVars(),
-			$displayTitle,
-			$lang
-		);
-	}
-
 	public function redirectRegexp(): string {
 		$this->loadSiteData();
 		return $this->savedRedirectRegexp;
@@ -615,11 +575,6 @@ class SiteConfig extends ISiteConfig {
 	public function categoryRegexp(): string {
 		$this->loadSiteData();
 		return $this->savedCategoryRegexp;
-	}
-
-	public function bswRegexp(): string {
-		$this->loadSiteData();
-		return $this->savedBswRegexp;
 	}
 
 	public function timezoneOffset(): int {
@@ -642,6 +597,12 @@ class SiteConfig extends ISiteConfig {
 	protected function getVariableIDs(): array {
 		$this->loadSiteData();
 		return $this->apiVariables;
+	}
+
+	/** @inheritDoc */
+	protected function getDoubleUnderscoreIDs(): array {
+		$this->loadSiteData();
+		return $this->apiDoubleUnderscores;
 	}
 
 	/** @inheritDoc */
@@ -723,7 +684,7 @@ class SiteConfig extends ISiteConfig {
 			}
 
 			$syn = $func;
-			if ( substr( $syn, -1 ) === ':' ) {
+			if ( str_ends_with( $syn, ':' ) ) {
 				$syn = substr( $syn, 0, -1 );
 			}
 			if ( !isset( self::$noHashFunctions[$magicword] ) ) {
@@ -828,14 +789,7 @@ class SiteConfig extends ISiteConfig {
 		return $this->protocols;
 	}
 
-	/** @var ?MockMetrics */
-	private $metrics;
-
-	/** @inheritDoc */
-	public function metrics(): ?StatsdDataFactoryInterface {
-		if ( $this->metrics === null ) {
-			$this->metrics = new MockMetrics();
-		}
+	public function getMockMetrics(): MockMetrics {
 		return $this->metrics;
 	}
 
@@ -863,6 +817,29 @@ class SiteConfig extends ISiteConfig {
 		$this->metrics->timing( $name, $value );
 	}
 
+	/**
+	 * Record a histogram metric
+	 * @param string $name
+	 * @param float $value A time value in milliseconds
+	 * @param array $buckets The buckets used in this histogram
+	 * @param array $labels The metric labels
+	 * @return void
+	 */
+	public function observeHistogram( string $name, float $value, array $buckets, array $labels ) {
+		$this->metrics->histogram( $name, $value, $buckets, $labels );
+	}
+
+	/**
+	 * Generate mock histogram buckets
+	 *
+	 * @param float $mean
+	 * @param int $skip
+	 * @return list<float>
+	 */
+	public function getHistogramBuckets( float $mean, int $skip ) {
+		return [ 0., $mean, 2 * $mean ];
+	}
+
 	/** @inheritDoc */
 	public function getNoFollowConfig(): array {
 		$this->loadSiteData();
@@ -877,5 +854,12 @@ class SiteConfig extends ISiteConfig {
 	public function getExternalLinkTarget() {
 		$this->loadSiteData();
 		return $this->siteData['externallinktarget'] ?? false;
+	}
+
+	/** @inheritDoc */
+	public function getUploadUrl( LinkTarget $fileName ): string {
+		$specialUploadName = $this->getSpecialPageAliases( 'Upload' )[0] ?? 'Upload';
+		$encodedFileName = str_replace( [ '%3A', '%2A' ], [ ':', '*' ], urlencode( $fileName->getDBkey() ) );
+		return "./Special:$specialUploadName?wpDestFile={$encodedFileName}";
 	}
 }

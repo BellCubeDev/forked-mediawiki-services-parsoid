@@ -4,11 +4,14 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Wt2Html;
 
 use Generator;
+use stdClass;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Core\SelectiveUpdateData;
+use Wikimedia\Parsoid\Core\SourceRange;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
-use Wikimedia\Parsoid\Tokens\SourceRange;
 use Wikimedia\Parsoid\Utils\ContentUtils;
 use Wikimedia\Parsoid\Wt2Html\DOM\Processors\DOMPPTraverser;
 
@@ -22,13 +25,10 @@ class DOMProcessorPipeline extends PipelineStage {
 	private ParsoidExtensionAPI $extApi; // Provides post-processing support to extensions
 	private string $timeProfile = '';
 	private ?SelectiveUpdateData $selparData = null;
+	private ?stdClass $tplInfo = null;
 
-	public function __construct(
-		Env $env, array $options = [], string $stageId = "",
-		?PipelineStage $prevStage = null
-	) {
-		parent::__construct( $env, $prevStage );
-
+	public function __construct( Env $env, array $options = [], string $stageId = "" ) {
+		parent::__construct( $env );
 		$this->options = $options;
 		$this->extApi = new ParsoidExtensionAPI( $env );
 	}
@@ -56,8 +56,8 @@ class DOMProcessorPipeline extends PipelineStage {
 	/**
 	 * @inheritDoc
 	 */
-	public function setSourceOffsets( SourceRange $so ): void {
-		$this->options['sourceOffsets'] = $so;
+	public function setSrcOffsets( SourceRange $srcOffsets ): void {
+		$this->options['srcOffsets'] = $srcOffsets;
 	}
 
 	public function doPostProcess( Node $node ): void {
@@ -74,7 +74,6 @@ class DOMProcessorPipeline extends PipelineStage {
 		}
 
 		$prefix = null;
-		$traceLevel = null;
 		$resourceCategory = null;
 
 		$profile = null;
@@ -107,7 +106,7 @@ class DOMProcessorPipeline extends PipelineStage {
 					" ",
 					( strlen( $pp['name'] ) < 30 ) ? 30 - strlen( $pp['name'] ) : 0
 				);
-				$ppStart = microtime( true );
+				$ppStart = hrtime( true );
 			}
 
 			$opts = null;
@@ -136,6 +135,8 @@ class DOMProcessorPipeline extends PipelineStage {
 					'extApi' => $this->extApi,
 					'frame' => $this->frame,
 					'selparData' => $this->selparData,
+					// For linting embedded docs
+					'tplInfo' => $this->tplInfo,
 				] + $this->options,
 				$this->atTopLevel
 			);
@@ -149,11 +150,11 @@ class DOMProcessorPipeline extends PipelineStage {
 			}
 
 			if ( $profile ) {
-				$ppElapsed = 1000 * ( microtime( true ) - $ppStart );
+				$ppElapsed = hrtime( true ) - $ppStart;
 				if ( $this->atTopLevel ) {
 					$this->timeProfile .= str_pad( $prefix . '; ' . $ppName, 65 ) .
 						' time = ' .
-						str_pad( number_format( $ppElapsed, 2 ), 10, ' ', STR_PAD_LEFT ) . "\n";
+						str_pad( number_format( $ppElapsed / 1000000, 2 ), 10, ' ', STR_PAD_LEFT ) . "\n";
 				}
 				$profile->bumpTimeUse( $resourceCategory, $ppElapsed, 'DOM' );
 			}
@@ -163,30 +164,44 @@ class DOMProcessorPipeline extends PipelineStage {
 	/**
 	 * @inheritDoc
 	 */
-	public function process( $node, array $opts ) {
-		if ( isset( $opts['selparData'] ) ) {
-			$this->selparData = $opts['selparData'];
+	public function process(
+		string|array|DocumentFragment|Element $input,
+		array $options
+	): array|Element|DocumentFragment {
+		if ( isset( $options['selparData'] ) ) {
+			$this->selparData = $options['selparData'];
 		}
-		'@phan-var Node $node'; // @var Node $node
-		$this->doPostProcess( $node );
+		'@phan-var Node $input'; // @var Node $input
+		$this->doPostProcess( $input );
 		// @phan-suppress-next-line PhanTypeMismatchReturnSuperType
-		return $node;
+		return $input;
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function processChunkily( $input, array $options ): Generator {
-		if ( $this->prevStage ) {
-			// The previous stage will yield a DOM.
-			// FIXME: Should we change the signature of that to return a DOM
-			// If we do so, a pipeline stage returns either a generator or
-			// concrete output (in this case, a DOM).
-			$node = $this->prevStage->processChunkily( $input, $options )->current();
-		} else {
-			$node = $input;
+	public function processChunkily(
+		string|array|DocumentFragment|Element $input,
+		array $options
+	): Generator {
+		if ( $input !== [] ) {
+			$this->process( $input, $options );
+			yield $input;
 		}
-		$this->process( $node, $options );
-		yield $node;
+	}
+
+	/**
+	 * @inheritDoc
+	 */
+	public function resetState( array $options ): void {
+		parent::resetState( $options );
+		$this->tplInfo = $options['tplInfo'] ?? null;
+	}
+
+	/**
+	 * @inheritDoc
+	 */
+	public function finalize(): Generator {
+		yield [];
 	}
 }

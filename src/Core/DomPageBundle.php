@@ -4,16 +4,16 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Core;
 
 use Wikimedia\Assert\Assert;
-use Wikimedia\JsonCodec\JsonCodecable;
-use Wikimedia\JsonCodec\JsonCodecableTrait;
+use Wikimedia\JsonCodec\Hint;
+use Wikimedia\JsonCodec\JsonCodec;
+use Wikimedia\Parsoid\Config\SiteConfig;
 use Wikimedia\Parsoid\DOM\Document;
-use Wikimedia\Parsoid\DOM\Element;
-use Wikimedia\Parsoid\DOM\Node;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\DOM\DocumentFragment;
+use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
-use Wikimedia\Parsoid\Wt2Html\XMLSerializer;
+use Wikimedia\Parsoid\Wt2Html\XHtmlSerializer;
 
 /**
  * A page bundle stores an HTML DOM with separated data-parsoid and
@@ -26,54 +26,30 @@ use Wikimedia\Parsoid\Wt2Html\XMLSerializer;
  * array" form; that is, they are flat arrays appropriate for json-encoding
  * and do not contain DataParsoid or DataMw objects.
  *
- * See PageBundle for a similar structure used where the HTML DOM has been
+ * See HtmlPageBundle for a similar structure used where the HTML DOM has been
  * serialized into a string.
  */
-class DomPageBundle implements JsonCodecable {
-	use JsonCodecableTrait;
-
-	/** The document, as a DOM. */
-	public ?Document $doc;
-
-	/**
-	 * A map from ID to the array serialization of DataParsoid for the Node
-	 * with that ID.
-	 *
-	 * @var null|array{counter?:int,offsetType?:'byte'|'ucs2'|'char',ids:array<string,array>}
-	 */
-	public $parsoid;
-
-	/**
-	 * A map from ID to the array serialization of DataMw for the Node
-	 * with that ID.
-	 *
-	 * @var null|array{ids:array<string,array>}
-	 */
-	public $mw;
-
-	/** @var ?string */
-	public $version;
-
-	/**
-	 * A map of HTTP headers: both name and value should be strings.
-	 * @var array<string,string>|null
-	 */
-	public $headers;
-
-	/** @var string|null */
-	public $contentmodel;
+class DomPageBundle extends BasePageBundle {
+	private bool $invalid = false;
 
 	public function __construct(
-		Document $doc, ?array $parsoid = null, ?array $mw = null,
-		?string $version = null, ?array $headers = null,
-		?string $contentmodel = null
+		/** The document, as a DOM. */
+		public Document $doc,
+		?array $parsoid = null, ?array $mw = null,
+		?array $counters = null,
+		?string $contentVersion = null, ?array $headers = null,
+		?string $contentmodel = null,
+		/** @var array<string,DocumentFragment> Additional named DocumentFragments. */
+		public array $fragments = [],
 	) {
-		$this->doc = $doc;
-		$this->parsoid = $parsoid;
-		$this->mw = $mw;
-		$this->version = $version;
-		$this->headers = $headers;
-		$this->contentmodel = $contentmodel;
+		parent::__construct(
+			parsoid: $parsoid,
+			mw: $mw,
+			counters: $counters,
+			contentVersion: $contentVersion,
+			headers: $headers,
+			contentmodel: $contentmodel,
+		);
 		Assert::invariant(
 			!self::isSingleDocument( $doc ),
 			'single document should be unpacked before DomPageBundle created'
@@ -82,45 +58,67 @@ class DomPageBundle implements JsonCodecable {
 
 	public static function newEmpty(
 		Document $doc,
-		?string $version = null,
+		?string $contentVersion = null,
 		?array $headers = null,
-		?string $contentmodel = null
+		?string $contentmodel = null,
 	): self {
 		return new DomPageBundle(
 			$doc,
 			[
-				'counter' => -1,
 				'ids' => [],
 			],
 			[
 				'ids' => [],
 			],
-			$version,
+			[
+				'nodedata' => -1,
+				'annotation' => -1,
+				'transclusion' => -1,
+			],
+			$contentVersion,
 			$headers,
 			$contentmodel
 		);
 	}
 
 	/**
-	 * Create a DomPageBundle from a PageBundle.
+	 * Create a DomPageBundle from a HtmlPageBundle.
 	 *
-	 * This simply parses the HTML string from the PageBundle, preserving
+	 * This simply parses the HTML string from the HtmlPageBundle, preserving
 	 * the metadata.
 	 */
-	public static function fromPageBundle( PageBundle $pb ): DomPageBundle {
+	public static function fromHtmlPageBundle( HtmlPageBundle $pb ): DomPageBundle {
+		$doc = DOMUtils::parseHTML( $pb->html );
+		$fragments = array_map(
+			static fn ( $html )=>DOMUtils::parseHTMLToFragment( $doc, $html ),
+			$pb->fragments
+		);
 		return new DomPageBundle(
-			DOMUtils::parseHTML( $pb->html ),
+			$doc,
 			$pb->parsoid,
 			$pb->mw,
-			$pb->version,
+			$pb->counters,
+			$pb->contentVersion,
 			$pb->headers,
-			$pb->contentmodel
+			$pb->contentmodel,
+			$fragments,
 		);
 	}
 
 	/**
 	 * Return a DOM from the contents of this page bundle.
 	 *
+	 * @note Although technically the Document and DocumentFragments
+	 * held by the DomPageBundle are the same as the Document and
+	 * DocumentFragments returned from this method, the former are not
+	 * directly usable (parsoid/mw attributes are not loaded or present
+	 * in inline attributes) while the latter are.  It is recommended
+	 * that you treat the Document/DocumentFragment held by the DomPageBundle
+	 * and the Document/DocumentFragment returned by this method as separate
+	 * objects and consider the DomPageBundle "used up" and invalid once
+	 * ::toDom() is called.
+	 *
+	 * @param bool $load
 	 * If `$load` is true (the default), the returned DOM will be prepared
 	 * and loaded using `$options`.
 	 *
@@ -128,75 +126,44 @@ class DomPageBundle implements JsonCodecable {
 	 * page bundle will be converted to inline attributes in the DOM.  This
 	 * process is less efficient than preparing and loading the document
 	 * directly from the DOM and should be avoided if possible.
+	 * @param ?array $options Additional options to
+	 *  DOMDataUtils::prepareAndLoadDoc, used when $load is true.
+	 * @param ?array<string,DocumentFragment> &$fragments Additional fragments
+	 *  present in the page bundle, which will also be loaded as necessary.
+	 *  This is an output parameter.
+	 * @param ?SiteConfig $siteConfig used to initialize the document codec
 	 */
-	public function toDom( bool $load = true, ?array $options = null ): Document {
+	public function toDom(
+		bool $load = true, ?array $options = null,
+		?array &$fragments = null,
+		?SiteConfig $siteConfig = null
+	): Document {
+		Assert::invariant( !$this->invalid, "invalidated" );
 		$doc = $this->doc;
+		$options ??= [];
 		if ( $load ) {
-			$options ??= [];
-			DOMDataUtils::prepareDoc( $doc );
-			$body = DOMCompat::getBody( $doc );
-			'@phan-var Element $body'; // assert non-null
-			DOMDataUtils::visitAndLoadDataAttribs(
-				$body,
-				[
-					'loadFromPageBundle' => $this,
-				] + $options + [
-					'markNew' => true,
-					'validateXMLNames' => true,
-				]
-			);
-			DOMDataUtils::getBag( $doc )->loaded = true;
-		} else {
-			self::apply( $doc, $this );
-		}
-		$this->doc = null; // Prevent reuse of the DomPageBundle
-		return $doc;
-	}
-
-	/**
-	 * Applies the `data-*` attributes JSON structure to the document.
-	 * Leaves `id` attributes behind -- they are used by citation code to
-	 * extract `<ref>` body from the DOM.
-	 *
-	 * @param Document $doc doc
-	 * @param DomPageBundle $pb page bundle
-	 */
-	private static function apply( Document $doc, DomPageBundle $pb ): void {
-		Assert::invariant(
-			!self::isSingleDocument( $doc ),
-			"conflicting page bundle found in document"
-		);
-		$apply = static function ( Node $node ) use ( $pb ): void {
-			if ( $node instanceof Element ) {
-				$id = DOMCompat::getAttribute( $node, 'id' );
-				if ( $id === null ) {
-					return;
-				}
-				if ( isset( $pb->parsoid['ids'][$id] ) ) {
-					DOMDataUtils::setJSONAttribute(
-						$node, 'data-parsoid', $pb->parsoid['ids'][$id]
-					);
-				}
-				if ( isset( $pb->mw['ids'][$id] ) ) {
-					// Only apply if it isn't already set.  This means
-					// earlier applications of the pagebundle have higher
-					// precedence, inline data being the highest.
-					if ( !$node->hasAttribute( 'data-mw' ) ) {
-						DOMDataUtils::setJSONAttribute(
-							$node, 'data-mw', $pb->mw['ids'][$id]
-						);
-					}
-				}
+			$fragments = [];
+			foreach ( $this->fragments as $name => $f ) {
+				$fragments[$name] = $f;
 			}
-		};
-		DOMUtils::visitDOM(
-			DOMCompat::getBody( $doc ), $apply
-		);
-		// For fragment bank representations, visit <template> nodes in the
-		// <head> as well.
-		DOMUtils::visitDOM(
-			DOMCompat::getHead( $doc ), $apply
-		);
+			$options['loadFromPageBundle'] = $this;
+			$options['fragments'] = $this->fragments;
+			$siteConfig ??= $options['siteConfig'] ?? null;
+			if ( $siteConfig === null ) {
+				PHPUtils::deprecated( __METHOD__ . ' without SiteConfig', '0.24' );
+				$siteConfig = new MockSiteConfig( [] );
+			}
+			DOMDataUtils::prepareAndLoadDoc( $doc, $siteConfig, $options );
+		} else {
+			PHPUtils::deprecated( __METHOD__ . ' with $load=false', '0.23' );
+			$doc = $this->toInlineAttributeDocument(
+				siteConfig: $siteConfig ?? new MockSiteConfig( [] ),
+				options: $options,
+				fragments: $fragments
+			);
+		}
+		$this->invalid = true;
+		return $doc;
 	}
 
 	/**
@@ -206,6 +173,7 @@ class DomPageBundle implements JsonCodecable {
 	 * @see ::fromSingleDocument()
 	 */
 	public function toSingleDocument(): Document {
+		Assert::invariant( !$this->invalid, "invalidated" );
 		$script = DOMUtils::appendToHead( $this->doc, 'script', [
 			'id' => 'mw-pagebundle',
 			'type' => 'application/x-mw-pagebundle',
@@ -213,7 +181,7 @@ class DomPageBundle implements JsonCodecable {
 		$script->appendChild( $this->doc->createTextNode( $this->encodeForHeadElement() ) );
 		$doc = $this->doc;
 		// Invalidate this DomPageBundle to prevent us from using it again.
-		$this->doc = null;
+		$this->invalid = true;
 		return $doc;
 	}
 
@@ -229,7 +197,6 @@ class DomPageBundle implements JsonCodecable {
 	 * @return DomPageBundle
 	 */
 	public static function fromSingleDocument( Document $doc, array $options = [] ): DomPageBundle {
-		$pb = null;
 		$dpScriptElt = DOMCompat::getElementById( $doc, 'mw-pagebundle' );
 		Assert::invariant( $dpScriptElt !== null, "no page bundle found" );
 		$dpScriptElt->parentNode->removeChild( $dpScriptElt );
@@ -244,30 +211,37 @@ class DomPageBundle implements JsonCodecable {
 	 * page bundle.
 	 *
 	 * @param Document $doc Should be "prepared and loaded"
+	 * @param SiteConfig $siteConfig
 	 * @param array $options store options
+	 * @param array<string,DocumentFragment> $fragments
 	 * @return DomPageBundle
 	 */
-	public static function fromLoadedDocument( Document $doc, array $options = [] ): DomPageBundle {
+	public static function fromLoadedDocument(
+		Document $doc, SiteConfig $siteConfig,
+		array $options = [], array $fragments = [],
+	): DomPageBundle {
 		$metadata = $options['pageBundle'] ?? null;
 		$dpb = self::newEmpty(
 			$doc,
-			$metadata->version ?? $options['contentversion'] ?? null,
+			$metadata->contentVersion ?? $options['contentversion'] ?? null,
 			$metadata->headers ?? $options['headers'] ?? null,
-			$metadata->contentmodel ?? $options['contentmodel'] ?? null
+			$metadata->contentmodel ?? $options['contentmodel'] ?? null,
 		);
-		// XXX We can't create a full idIndex unless we can traverse
-		// extension content, which requires an Env or a ParsoidExtensionAPI,
-		// but as long as your extension content doesn't contain IDs beginning
-		// with 'mw' you'll be fine.
-		$env = $options['env'] ?? $options['extAPI'] ?? null;
+		// FIXME: Should we init $dpb->counters here using databag?
+		$options = [
+			'storeInPageBundle' => $dpb,
+			'outputContentVersion' => $dpb->contentVersion,
+			'idIndex' => DOMDataUtils::usedIdIndex( $siteConfig, $doc, $fragments ),
+		] + $options;
 		DOMDataUtils::visitAndStoreDataAttribs(
-			DOMCompat::getBody( $doc ),
-			[
-				'storeInPageBundle' => $dpb,
-				'outputContentVersion' => $dpb->version,
-				'idIndex' => DOMDataUtils::usedIdIndex( $env, $doc ),
-			] + $options
+			DOMCompat::getBody( $doc ), $options
 		);
+		foreach ( $fragments as $name => $f ) {
+			DOMDataUtils::visitAndStoreDataAttribs(
+				$f, $options
+			);
+			$dpb->fragments[$name] = $f;
+		}
 		return $dpb;
 	}
 
@@ -282,29 +256,69 @@ class DomPageBundle implements JsonCodecable {
 	/**
 	 * Convert this DomPageBundle to "single document" form, where page bundle
 	 * information is embedded in the <head> of the document.
-	 * @param array $options XMLSerializer options
+	 * @param array $options XHtmlSerializer options
 	 * @return string an HTML string
 	 */
 	public function toSingleDocumentHtml( array $options = [] ): string {
+		Assert::invariant( !$this->invalid, "invalidated" );
 		$doc = $this->toSingleDocument();
-		return XMLSerializer::serialize( $doc, $options )['html'];
+		return XHtmlSerializer::serialize( $doc, $options )['html'];
 	}
 
 	/**
 	 * Convert this DomPageBundle to "inline attribute" form, where page bundle
 	 * information is represented as inline JSON-valued attributes.
-	 * @param array $options XMLSerializer options
+	 * @param SiteConfig $siteConfig
+	 * @param array $options XHtmlSerializer options
+	 * @param array<string,DocumentFragment>|null &$fragments Additional fragments from the
+	 *  page bundle which will also be converted to "inline attribute" form.
+	 *  This is an output parameter.
+	 * @return Document a standalone document with page bundle information
+	 *  represented as inline JSON-valued attributes.
+	 */
+	public function toInlineAttributeDocument(
+		SiteConfig $siteConfig,
+		array $options = [],
+		?array &$fragments = null,
+	): Document {
+		Assert::invariant( !$this->invalid, "invalidated" );
+		$doc = $this->toDom( siteConfig: $siteConfig, fragments: $fragments );
+		$options = [
+			'fragments' => array_values( $fragments )
+		] + $options;
+		DOMDataUtils::storeAndUnprepareDoc( $doc, $options );
+		return $doc;
+	}
+
+	/**
+	 * Convert this DomPageBundle to "inline attribute" form, where page bundle
+	 * information is represented as inline JSON-valued attributes.
+	 * @param SiteConfig $siteConfig
+	 * @param array $options XHtmlSerializer options
+	 * @param array<string,string>|null &$fragments Additional fragments from the
+	 *  page bundle which will also be serialized to HTML strings.
+	 *  This is an output parameter.
 	 * @return string an HTML string
 	 */
-	public function toInlineAttributeHtml( array $options = [] ): string {
-		$doc = $this->toDom( false );
+	public function toInlineAttributeHtml(
+		SiteConfig $siteConfig,
+		array $options = [],
+		?array &$fragments = null,
+	): string {
+		$doc = $this->toInlineAttributeDocument(
+			siteConfig: $siteConfig, options: $options, fragments: $fragments
+		);
+		foreach ( $fragments as $name => $f ) {
+			// @phan-suppress-next-line PhanTypeMismatchArgument phan confused
+			$fragments[$name] = XHtmlSerializer::serialize( $f, $options )['html'];
+		}
 		if ( $options['body_only'] ?? false ) {
 			$node = DOMCompat::getBody( $doc );
 			$options['innerXML'] = true;
 		} else {
 			$node = $doc;
 		}
-		return XMLSerializer::serialize( $node, $options )['html'];
+		return XHtmlSerializer::serialize( $node, $options )['html'];
 	}
 
 	/**
@@ -313,8 +327,18 @@ class DomPageBundle implements JsonCodecable {
 	 */
 	private function encodeForHeadElement(): string {
 		// Note that $this->parsoid and $this->mw are already serialized arrays
-		// so a naive jsonEncode is sufficient.  We don't need a codec.
-		return PHPUtils::jsonEncode( [ 'parsoid' => $this->parsoid ?? [], 'mw' => $this->mw ?? [] ] );
+		// so a naive jsonEncode is sufficient.  We use a JsonCodec to ensure
+		// that objects stay objects and arrays stay arrays, though.
+		$json = [ 'parsoid' => $this->parsoid ?? [], 'mw' => $this->mw ?? [], 'counters' => $this->counters ?? [] ];
+		if ( $this->fragments ) {
+			// Preserve fragments in the <head>
+			$json['fragments'] = array_map(
+				static fn ( $f ) => XHtmlSerializer::serialize( $f, [] )['html'],
+				$this->fragments
+			);
+		}
+		$codec = new JsonCodec();
+		return $codec->toJsonString( $json, self::headElementHint() );
 	}
 
 	/**
@@ -324,27 +348,53 @@ class DomPageBundle implements JsonCodecable {
 	private static function decodeFromHeadElement( Document $doc, string $s, array $options = [] ): DomPageBundle {
 		// Note that only 'parsoid' and 'mw' are encoded, so these will be
 		// the only fields set in the decoded DomPageBundle
-		$decoded = PHPUtils::jsonDecode( $s );
+		// Even though 'parsoid' and 'mw' are encoded, use a JsonCodec so
+		// that objects stay objects and arrays stay arrays.
+		$codec = new JsonCodec();
+		$decoded = $codec->newFromJsonString( $s, self::headElementHint() );
+		$fragments = array_map(
+			static fn ( $html ) => DOMUtils::parseHTMLToFragment( $doc, $html ),
+			$decoded['fragments'] ?? []
+		);
+		// Backward compatibility with Parsoid < 0.23
+		if ( !isset( $decoded['counters'] ) ) {
+			$decoded['counters'] = [
+				'nodedata' => $decoded['parsoid']['counter'] ?? -1,
+				'annotation' => -1,
+				'transclusion' => -1,
+			];
+		}
+		if ( isset( $decoded['parsoid']['counter'] ) ) {
+			unset( $decoded['parsoid']['counter'] );
+		}
 		return new DomPageBundle(
 			$doc,
 			$decoded['parsoid'] ?? null,
 			$decoded['mw'] ?? null,
+			$decoded['counters'] ?? null,
 			$options['contentversion'] ?? null,
 			$options['headers'] ?? null,
-			$options['contentmodel'] ?? null
+			$options['contentmodel'] ?? null,
+			$fragments,
 		);
+	}
+
+	private static function headElementHint(): Hint {
+		// @phan-suppress-next-line PhanUndeclaredClassReference array
+		return Hint::build( 'array', Hint::LIST, Hint::LIST, Hint::LIST );
 	}
 
 	// JsonCodecable -------------
 
 	/** @inheritDoc */
 	public function toJsonArray(): array {
-		return PageBundle::fromDomPageBundle( $this )->toJsonArray();
+		Assert::invariant( !$this->invalid, "invalidated" );
+		return HtmlPageBundle::fromDomPageBundle( $this )->toJsonArray();
 	}
 
 	/** @inheritDoc */
 	public static function newFromJsonArray( array $json ): DomPageBundle {
-		$pb = PageBundle::newFromJsonArray( $json );
-		return self::fromPageBundle( $pb );
+		$pb = HtmlPageBundle::newFromJsonArray( $json );
+		return self::fromHtmlPageBundle( $pb );
 	}
 }

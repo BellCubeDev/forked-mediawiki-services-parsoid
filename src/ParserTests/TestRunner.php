@@ -6,24 +6,23 @@ namespace Wikimedia\Parsoid\ParserTests;
 use Closure;
 use Psr\Log\LoggerInterface;
 use Wikimedia\Assert\Assert;
-use Wikimedia\Bcp47Code\Bcp47CodeValue;
 use Wikimedia\Parsoid\Config\Api\DataAccess;
 use Wikimedia\Parsoid\Config\Api\PageConfig;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Config\StubMetadataCollector;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\SelectiveUpdateData;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\DOM\Element;
+use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
 use Wikimedia\Parsoid\Mocks\MockPageConfig;
 use Wikimedia\Parsoid\Mocks\MockPageContent;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\ScriptUtils;
 use Wikimedia\Parsoid\Utils\Title;
-use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Wt2Html\PageConfigFrame;
 
 /**
@@ -202,6 +201,7 @@ class TestRunner {
 	 * @var array
 	 */
 	private $envOptions;
+	private array $skipped = [];
 
 	/**
 	 * @param string $testFilePath
@@ -226,13 +226,16 @@ class TestRunner {
 		$this->stats = new Stats();
 		$this->stats->modes = $newModes;
 
-		$this->mockApi = new MockApiHelper( null, fn ( $title )=>$this->normalizeTitleKey( $title ) );
+		$this->mockApi = new MockApiHelper( null, $this->normalizeTitleKey( ... ) );
 		$this->siteConfig = new SiteConfig( $this->mockApi, [] );
 		$this->dataAccess = new DataAccess( $this->mockApi, $this->siteConfig, [ 'stripProto' => false ] );
 		$this->dummyEnv = new Env(
 			$this->siteConfig,
 			// Unused; needed to satisfy Env signature requirements
-			new MockPageConfig( $this->siteConfig, [], new MockPageContent( [ 'main' => '' ] ) ),
+			new MockPageConfig(
+				$this->siteConfig, [],
+				new MockPageContent( [ 'main' => '' ], Title::newFromText( 'Parser Test', $this->siteConfig ) ),
+			),
 			// Unused; needed to satisfy Env signature requirements
 			$this->dataAccess,
 			// Unused; needed to satisfy Env signature requirements
@@ -274,16 +277,19 @@ class TestRunner {
 		return $env;
 	}
 
-	private function normalizeTitleKey( string $title ): string {
+	private function normalizeTitleKey( string $title ): ?string {
 		return $this->dummyEnv->normalizedTitleKey( $title, false, true );
 	}
 
+	/**
+	 * @return list<callable():void>
+	 */
 	private function addArticle( Article $art ): array {
 		$key = $this->normalizeTitleKey( $art->title );
 		$oldVal = $this->articles[$key] ?? null;
 		$this->articles[$key] = $art->text;
 		$teardown = [
-			function () use ( $key, $oldVal ) {
+			function () use ( $key, $oldVal ): void {
 				$this->articles[$key] = $oldVal;
 			},
 			$this->mockApi->addArticle( $key, $art ),
@@ -314,7 +320,10 @@ class TestRunner {
 		}
 		if ( !ScriptUtils::booleanOption( $options['quieter'] ?? '' ) ) {
 			if ( $this->knownFailuresPath ) {
-				error_log( 'Loaded known failures from ' . $this->knownFailuresPath );
+				// Only report if we failed to find a known failures file.
+				if ( !ScriptUtils::booleanOption( $options['quiet'] ?? '' ) ) {
+					error_log( 'Loaded known failures from ' . $this->knownFailuresPath );
+				}
 			} else {
 				error_log( 'No known failures found.' );
 			}
@@ -346,9 +355,9 @@ class TestRunner {
 			// Since this was set when serializing we need to setup a new doc
 			$env->setupTopLevelDoc();
 		}
-		$handler = $env->getContentHandler();
+		// ParserTests don't go through src/Parsoid.php and hence require this here
 		$extApi = new ParsoidExtensionAPI( $env );
-		$doc = $handler->toDOM( $extApi );
+		$doc = $env->getContentHandler()->toDOM( $extApi );
 		DOMDataUtils::visitAndStoreDataAttribs( DOMCompat::getBody( $doc ), [
 			'storeInPageBundle' => false,
 		] );
@@ -365,7 +374,6 @@ class TestRunner {
 	 * @return string
 	 */
 	private function convertHtml2Wt( Env $env, Test $test, string $mode, Document $doc ): string {
-		$startsAtWikitext = $mode === 'wt2wt' || $mode === 'wt2html' || $mode === 'selser';
 		if ( $mode === 'selser' ) {
 			$selserData = new SelectiveUpdateData( $test->wikitext, $test->cachedBODYstr );
 		} else {
@@ -375,15 +383,16 @@ class TestRunner {
 				!DOMDataUtils::isPreparedAndLoaded( $doc ),
 				"doc should not be prepared and loaded already"
 		);
-		DOMDataUtils::prepareDoc( $doc );
-		DOMDataUtils::visitAndLoadDataAttribs(
-			DOMCompat::getBody( $doc ), [
-				'markNew' => true, 'validateXMLNames' => true,
-			]
-		);
-		// Mark the document as loaded so we can try to catch errors which
-		// might try to reload this again later.
-		DOMDataUtils::getBag( $doc )->loaded = true;
+		DOMDataUtils::prepareAndLoadDoc( $doc, $env->getSiteConfig() );
+
+		// Introduce randomized getTemp() calls on the edited DOM
+		// on 10% of the nodes. See T409675 for why this exists.
+		// These getTemp() calls shouldn't change test results at all.
+		 DOMUtils::visitDOM( DOMCompat::getBody( $doc ), static function ( Node $node ) {
+			if ( $node instanceof Element && ( rand( 1, 100 ) < 10 ) ) {
+				DOMDataUtils::getDataParsoid( $node )->getTemp();
+			}
+		 } );
 
 		$env->setupTopLevelDoc( $doc );
 		$extApi = new ParsoidExtensionAPI( $env );
@@ -399,42 +408,16 @@ class TestRunner {
 	private function runTest( Test $test, string $mode, array $options ): void {
 		$test->time = [];
 		$testOpts = $test->options;
+		if ( $testOpts['langconv'] ?? null ) {
+			// Variant conversion has moved to core
+			return;
+		}
 
 		// These changes are for environment options that change between runs of
 		// different modes. See `processTest` for changes per test.
 
 		// Page language matches "wiki language" (which is set by
 		// the item 'language' option).
-
-		// Variant conversion is disabled by default
-		$this->envOptions['wtVariantLanguage'] = null;
-		$this->envOptions['htmlVariantLanguage'] = null;
-		// The test can explicitly opt-in to variant conversion with the
-		// 'langconv' option.
-		if ( $testOpts['langconv'] ?? null ) {
-			// These test option names are deprecated:
-			// (Note that test options names are lowercased by the reader.)
-			if ( $testOpts['sourcevariant'] ?? false ) {
-				$this->envOptions['wtVariantLanguage'] = Utils::mwCodeToBcp47(
-					$testOpts['sourcevariant'], true, $this->siteConfig->getLogger()
-				);
-			}
-			if ( $testOpts['variant'] ?? false ) {
-				$this->envOptions['htmlVariantLanguage'] = Utils::mwCodeToBcp47(
-					$testOpts['variant'], true, $this->siteConfig->getLogger()
-				);
-			}
-			// Preferred option names, which are also specified in bcp-47 codes
-			// (Note that test options names are lowercased by the reader.)
-			if ( $testOpts['wtvariantlanguage'] ?? false ) {
-				$this->envOptions['wtVariantLanguage'] =
-					new Bcp47CodeValue( $testOpts['wtvariantlanguage'] );
-			}
-			if ( $testOpts['htmlvariantlanguage'] ?? false ) {
-				$this->envOptions['htmlVariantLanguage'] =
-					new Bcp47CodeValue( $testOpts['htmlvariantlanguage'] );
-			}
-		}
 
 		$env = $this->newEnv( $test, $test->wikitext ?? '' );
 
@@ -447,8 +430,7 @@ class TestRunner {
 			!empty( $testOpts['parsoid'] ) &&
 			!isset( $testOpts['parsoid']['normalizePhp'] )
 		);
-		$test->time['start'] = microtime( true );
-		$doc = null;
+		$test->time['start'] = hrtime( true );
 		$wt = null;
 
 		if ( isset( $test->sections['html/parsoid+standalone'] ) ) {
@@ -458,16 +440,16 @@ class TestRunner {
 		// Source preparation
 		if ( $startsAtHtml ) {
 			$html = $test->parsoidHtml ?? '';
-			if ( !$parsoidOnly ) {
-				// Strip some php output that has no wikitext representation
-				// (like .mw-editsection) and won't html2html roundtrip and
-				// therefore causes false failures.
-				$html = TestUtils::normalizePhpOutput( $html );
-			}
 			// FUTURE WORK: it would be better if we used
 			// ContentUtils::createAndLoadDocument() here -- and for all of the
 			// ::parseHTML() calls below this as well.
 			$doc = DOMUtils::parseHTML( $html );
+			if ( !$parsoidOnly ) {
+				// Strip some php output that has no wikitext representation
+				// (like .mw-editsection) and won't html2html roundtrip and
+				// therefore causes false failures.
+				TestUtils::normalizePhpOutput( DOMCompat::getBody( $doc ) );
+			}
 			$wt = $this->convertHtml2Wt( $env, $test, $mode, $doc );
 		} else { // startsAtWikitext
 			// Always serialize DOM to string and reparse before passing to wt2wt
@@ -582,7 +564,10 @@ class TestRunner {
 		}
 
 		if ( isset( $opts['extlinks'] ) ) {
-			foreach ( $output->getExternalLinks() as $url => $ignore ) {
+			$extLinks = $output->getExternalLinks();
+			// This is a set, variations in array order shouldn't matter
+			sort( $extLinks );
+			foreach ( $extLinks  as $url ) {
 				$after[] = "extlink=$url";
 			}
 		}
@@ -631,8 +616,10 @@ class TestRunner {
 				$propList = [ $propList ];
 			}
 			foreach ( $propList as $prop ) {
-				$after[] = "property[$prop]=" .
-					( $output->getPageProperty( $prop ) ?? '' );
+				if ( $output->getPageProperty( $prop ) !== null ) {
+					$after[] = "property[$prop]=" .
+						$output->getPageProperty( $prop );
+				}
 			}
 		}
 		if ( isset( $opts['showflags'] ) ) {
@@ -686,6 +673,7 @@ class TestRunner {
 			$test->sections['metadata/parsoid+standalone'] ??
 			// specific results for parsoid
 			$test->sections['metadata/parsoid'] ??
+			$test->sections['metadata/standalone'] ??
 			// generic for all parsers (even standalone)
 			$test->sections['metadata'] ??
 			// missing (== use legacy combined output format)
@@ -706,7 +694,7 @@ class TestRunner {
 		Env $env, Test $test, array $options, string $mode, Document $doc
 	): void {
 		$modeObj = new TestMode( $mode );
-		$test->time['end'] = microtime( true );
+		$test->time['end'] = hrtime( true );
 		$metadataExpected = self::getStandaloneMetadataSection( $test );
 		$metadataActual = null;
 		if ( isset( $test->options['nohtml'] ) ) {
@@ -754,7 +742,7 @@ class TestRunner {
 	private function processSerializedWT(
 		Env $env, Test $test, array $options, string $mode, string $wikitext
 	): void {
-		$test->time['end'] = microtime( true );
+		$test->time['end'] = hrtime( true );
 
 		if ( $mode === 'selser' && $options['selser'] !== 'noauto' ) {
 			if ( $test->changetree === [ 5 ] ) {
@@ -806,39 +794,6 @@ class TestRunner {
 		);
 	}
 
-	/**
-	 * Removes DSR from data-parsoid for test normalization of a complete document. If
-	 * data-parsoid gets subsequently empty, removes it too.
-	 * @param string $raw
-	 * @return string
-	 */
-	private function filterDsr( string $raw ): string {
-		$doc = ContentUtils::createAndLoadDocument( $raw );
-		foreach ( $doc->childNodes as $child ) {
-			if ( $child instanceof Element ) {
-				$this->filterNodeDsr( $child );
-			}
-		}
-		$ret = ContentUtils::ppToXML( DOMCompat::getBody( $doc ), [ 'innerXML' => true ] );
-		$ret = preg_replace( '/\sdata-parsoid="{}"/', '', $ret );
-		return $ret;
-	}
-
-	/**
-	 * Removes DSR from data-parsoid for test normalization of an element.
-	 */
-	private function filterNodeDsr( Element $el ) {
-		$dp = DOMDataUtils::getDataParsoid( $el );
-		unset( $dp->dsr );
-		// XXX: could also set TempData::IS_NEW if !$dp->isModified(),
-		// rather than using the preg_replace above.
-		foreach ( $el->childNodes as $child ) {
-			if ( $child instanceof Element ) {
-				$this->filterNodeDsr( $child );
-			}
-		}
-	}
-
 	private function checkWikitext(
 		Test $test, string $out, array $options, string $mode
 	): bool {
@@ -877,6 +832,9 @@ class TestRunner {
 			$this->stats, $test, $options, $mode, $expected, $actual );
 	}
 
+	/**
+	 * @return array{exitCode: int, stats: Stats, file: string, knownFailuresChanged: bool}
+	 */
 	private function updateKnownFailures( array $options ): array {
 		// Check in case any tests were removed but we didn't update
 		// the knownFailures
@@ -889,11 +847,11 @@ class TestRunner {
 				isset( $options['maxtests'] )
 			);
 		$offsetType = $options['offsetType'] ?? 'byte';
-
 		// Update knownFailures, if requested
 		if ( $allModes ||
 			ScriptUtils::booleanOption( $options['updateKnownFailures'] ?? null )
 		) {
+			$testKnownFailures = [];
 			if ( $this->knownFailuresPath !== null ) {
 				$old = file_get_contents( $this->knownFailuresPath );
 			} else {
@@ -902,16 +860,66 @@ class TestRunner {
 				// end up with an empty array of known failures below.
 				$old = '{}';
 			}
-			$testKnownFailures = [];
+
 			$kfModes = array_merge( $options['modes'], [ 'metadata' ] );
+
+			if ( !$allModes ) {
+				$testKnownFailures = json_decode( $old, true );
+				foreach ( $testKnownFailures as $key => $knownFailure ) {
+					if ( !in_array( $key, $this->skipped, true ) ) {
+						$testKnownFailures[$key] = array_filter( $knownFailure,
+							static function ( $k ) use ( $kfModes ) {
+								return !in_array( $k, $kfModes, true ) &&
+									( !str_starts_with( $k, 'selser' ) || !in_array( 'selser', $kfModes, true ) );
+							}, ARRAY_FILTER_USE_KEY );
+					}
+				}
+			}
+
 			foreach ( $kfModes as $mode ) {
 				foreach ( $this->stats->modes[$mode]->failList as $fail ) {
 					$testKnownFailures[$fail['testName']] ??= [];
-					Assert::invariant(
-						!isset( $testKnownFailures[$fail['testName']][$mode . $fail['suffix']] ),
-						"Overwriting known failures result for " . $fail['testName'] . " " . $mode . $fail['suffix']
-					);
 					$testKnownFailures[$fail['testName']][$mode . $fail['suffix']] = $fail['raw'];
+				}
+			}
+
+			if ( !$allModes ) {
+				foreach ( $testKnownFailures as $key => $knownFailure ) {
+					if ( !in_array( $key, $this->skipped, true ) ) {
+						uksort( $knownFailure, static function ( string $a, string $b ) {
+							if ( str_starts_with( $a, 'selser' ) && str_starts_with( $b, 'selser' ) ) {
+								return 0;
+							}
+							if ( str_starts_with( $a, 'selser' ) ) {
+								if ( str_starts_with( $b, 'metadata' ) ) {
+									return -1;
+								}
+
+								return 1;
+							}
+							if ( str_starts_with( $b, 'selser' ) ) {
+								if ( str_starts_with( $a, 'metadata' ) ) {
+									return 1;
+								}
+
+								return -1;
+							}
+							$order =
+								[
+									'wt2html' => 1,
+									'wt2wt' => 2,
+									'html2wt' => 3,
+									'html2html' => 4,
+									'metadata' => 5
+								];
+							if ( $order[$a] < $order[$b] ) {
+								return -1;
+							} elseif ( $order[$b] < $order[$a] ) {
+								return 1;
+							}
+							return 0;
+						} );
+					}
 				}
 			}
 			// Sort, otherwise, titles get added above based on the first
@@ -957,9 +965,13 @@ class TestRunner {
 							 '(?:(?!!!\s*end)[\s\S])*' .
 							 ')(' . preg_quote( $fail['expected'], '/' ) .
 							 ')/m';
+						$hadDataParsoid = str_contains( $fail['expected'], 'data-parsoid' );
 						$fail['noDsr'] = $fail['raw'];
 						if ( $updateFormat === 'noDsr' && $mode !== 'metadata' ) {
-							$fail['noDsr'] = $this->filterDsr( $fail['noDsr'] );
+							$fail['noDsr'] = TestUtils::filterDsr(
+								$fail['noDsr'],
+								removeDataParsoid: !$hadDataParsoid
+							);
 						}
 						$fileContent = preg_replace_callback(
 							$exp,
@@ -1008,28 +1020,8 @@ class TestRunner {
 		}
 
 		$testOpts = $test->options;
-
-		// ensure that test is not skipped if it has a wikitext/edited or
-		// html/parsoid+langconv section (but not a parsoid html section)
-		$haveHtml = ( $test->parsoidHtml !== null ) ||
-			isset( $test->sections['wikitext/edited'] ) ||
-			isset( $test->sections['html/parsoid+standalone'] ) ||
-			isset( $test->sections['html/parsoid+langconv'] ) ||
-			self::getStandaloneMetadataSection( $test ) !== null;
-		$hasHtmlParsoid =
-			isset( $test->sections['html/parsoid'] ) ||
-			isset( $test->sections['html/parsoid+standalone'] );
-
-		// Skip test whose title does not match --filter
-		// or which is disabled or php-only
-		if ( $test->wikitext === null ||
-			!$haveHtml ||
-			( isset( $testOpts['disabled'] ) && !$this->runDisabled ) ||
-			( isset( $testOpts['php'] ) && !(
-				$hasHtmlParsoid || $this->runPHP )
-			) ||
-			!$test->matchesFilter( $this->testFilter )
-		) {
+		if ( $this->shouldSkipTest( $test, $testOpts ) ) {
+			$this->skipped[] = $test->testName;
 			return;
 		}
 
@@ -1131,7 +1123,14 @@ class TestRunner {
 			);
 		}
 
-		$this->siteConfig->v3pf = $test->config['wgParsoidExperimentalParserFunctionSupport'] ?? false;
+		if ( isset( $test->config['wgParsoidMaximumImages'] ) ) {
+			$this->siteConfig->setWt2htmlLimit(
+				'image',
+				(int)$test->config['wgParsoidMaximumImages']
+			);
+		}
+
+		$this->siteConfig->v3pf = $test->config['wgParsoidExperimentalParserFunctionOutput'] ?? false;
 
 		// Process test-specific options
 		if ( $testOpts ) {
@@ -1150,11 +1149,11 @@ class TestRunner {
 				$this->siteConfig->enableSubpagesForNS( 0 );
 			}
 
-			$allowedPrefixes = [ '' ]; // all allowed
+			$allowedPrefixes = [];
 			if ( isset( $testOpts['wgallowexternalimages'] ) &&
-				!preg_match( '/^(1|true|)$/D', $testOpts['wgallowexternalimages'] )
+				preg_match( '/^(1|true|)$/D', $testOpts['wgallowexternalimages'] )
 			) {
-				$allowedPrefixes = [];
+				$allowedPrefixes = [ '' ]; // all allowed
 			}
 			$this->siteConfig->allowedExternalImagePrefixes = $allowedPrefixes;
 
@@ -1184,8 +1183,7 @@ class TestRunner {
 		// Ensure ParserHook is always registered!
 		$teardown[] = $this->siteConfig->registerParserTestExtension( ParserHook::class );
 
-		$runner = $this;
-		$test->testAllModes( $targetModes, $options, Closure::fromCallable( [ $this, 'runTest' ] ) );
+		$test->testAllModes( $targetModes, $options, Closure::fromCallable( $this->runTest( ... ) ) );
 
 		foreach ( array_reverse( $teardown ) as $t ) {
 			$t();
@@ -1272,7 +1270,7 @@ class TestRunner {
 			try {
 				$this->envOptions = $defaultOpts;
 				$this->processTest( $test, $options );
-			} catch ( UnexpectedException $e ) {
+			} catch ( UnexpectedException ) {
 				// Exit unexpected
 				break;
 			}
@@ -1280,5 +1278,27 @@ class TestRunner {
 
 		// Update knownFailures
 		return $this->updateKnownFailures( $options );
+	}
+
+	private function shouldSkipTest( Test $test, array $testOpts ): bool {
+		// ensure that test is not skipped if it has a wikitext/edited
+		// section (but not a parsoid html section)
+		$haveHtml =
+			( $test->parsoidHtml !== null ) || isset( $test->sections['wikitext/edited'] ) ||
+			isset( $test->sections['html/parsoid+standalone'] ) ||
+			self::getStandaloneMetadataSection( $test ) !== null;
+		$hasHtmlParsoid =
+			isset( $test->sections['html/parsoid'] ) || isset( $test->sections['html/parsoid+standalone'] );
+		// Skip tests using the langconv option, as that implementation is
+		// being moved to core.
+		if ( $testOpts['langconv'] ?? null ) {
+			return true;
+		}
+
+		// Skip test whose title does not match --filter
+		// or which is disabled or php-only or uses langconv
+		return ( $test->wikitext === null || !$haveHtml || ( isset( $testOpts['disabled'] ) && !$this->runDisabled ) ||
+			( isset( $testOpts['php'] ) && !( $hasHtmlParsoid || $this->runPHP ) ) ||
+			!$test->matchesFilter( $this->testFilter ) );
 	}
 }

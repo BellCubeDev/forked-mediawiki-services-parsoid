@@ -6,12 +6,13 @@ namespace Wikimedia\Parsoid\Wt2Html\TT;
 use Wikimedia\Parsoid\Tokens\KV;
 use Wikimedia\Parsoid\Tokens\SelfclosingTagTk;
 use Wikimedia\Parsoid\Tokens\Token;
+use Wikimedia\Parsoid\Tokens\XMLTagTk;
 use Wikimedia\Parsoid\Wt2Html\TokenHandlerPipeline;
 
 /**
  * Handler for behavior switches, like '__TOC__' and similar.
  */
-class BehaviorSwitchHandler extends TokenHandler {
+class BehaviorSwitchHandler extends XMLTagBasedHandler {
 
 	public function __construct( TokenHandlerPipeline $manager, array $options ) {
 		parent::__construct( $manager, $options );
@@ -35,18 +36,18 @@ class BehaviorSwitchHandler extends TokenHandler {
 	 * Main handler.
 	 * See {@link TokenHandlerPipeline#addTransform}'s transformation parameter.
 	 *
-	 * @param Token $token
-	 * @return TokenHandlerResult
+	 * @return list<SelfclosingTagTk>
 	 */
-	public function onBehaviorSwitch( Token $token ): TokenHandlerResult {
+	public function onBehaviorSwitch( Token $token ): array {
 		$env = $this->env;
-		$magicWord = $env->getSiteConfig()->getMagicWordForBehaviorSwitch( $token->attribs[0]->v );
+		$magicWord = $token->attribs[0]->v;
 		$env->setBehaviorSwitch( $magicWord, true );
 		if ( isset( self::OUTPUT_FLAG_FROM_BEHAVIOR_SWITCH[$magicWord] ) ) {
 			$env->getMetadata()->setOutputFlag(
 				self::OUTPUT_FLAG_FROM_BEHAVIOR_SWITCH[$magicWord], true
 			);
 		}
+		$env->getMetadata()->setUnsortedPageProperty( $magicWord );
 		if (
 			$magicWord === 'hiddencat' &&
 			$env->getPageConfig()->getLinkTarget()->getNamespace() === 14 // NS_CATEGORY
@@ -62,13 +63,13 @@ class BehaviorSwitchHandler extends TokenHandler {
 			[ new KV( 'property', 'mw:PageProp/' . $magicWord ) ],
 			clone $token->dataParsoid
 		);
-		return new TokenHandlerResult( [ $metaToken ] );
+		return [ $metaToken ];
 	}
 
 	/**
 	 * @inheritDoc
 	 */
-	public function onTag( Token $token ): ?TokenHandlerResult {
+	public function onTag( XMLTagTk $token ): ?array {
 		return $token->getName() === 'behavior-switch' ? $this->onBehaviorSwitch( $token ) : null;
 	}
 }

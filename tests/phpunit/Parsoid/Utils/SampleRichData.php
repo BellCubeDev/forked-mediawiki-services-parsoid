@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Utils;
 
@@ -45,6 +46,11 @@ class SampleRichData implements RichCodecable {
 
 	public static function hint(): string {
 		return self::class;
+	}
+
+	/** @inheritDoc */
+	public function embeddedDocumentFragments(): \Iterator {
+		yield from [];
 	}
 
 	/** @inheritDoc */

@@ -3,6 +3,7 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Html2Wt\DOMHandlers;
 
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
@@ -10,7 +11,6 @@ use Wikimedia\Parsoid\Html2Wt\DiffUtils;
 use Wikimedia\Parsoid\Html2Wt\SerializerState;
 use Wikimedia\Parsoid\Html2Wt\WTSUtils;
 use Wikimedia\Parsoid\Utils\DiffDOMUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\WTUtils;
@@ -54,13 +54,14 @@ class MetaHandler extends DOMHandler {
 			if ( $this->needToWriteStartMeta( $state, $node ) ) {
 				$datamw = DOMDataUtils::getDataMw( $node );
 				$attrs = "";
-				if ( isset( $datamw->attrs ) ) {
-					foreach ( get_object_vars( $datamw->attrs ) as $k => $v ) {
-						if ( $v === "" ) {
-							$attrs .= ' ' . $k;
-						} else {
-							$attrs .= ' ' . $k . '="' . $v . '"';
-						}
+				foreach ( ( $datamw->getExtAttribs() ?? [] ) as $k => $v ) {
+					// numeric $k will get converted to int by PHP when
+					// they are used as array keys
+					$k = (string)$k;
+					if ( $v === "" ) {
+						$attrs .= ' ' . $k;
+					} else {
+						$attrs .= ' ' . $k . '="' . $v . '"';
 					}
 				}
 				// Follow-up on attributes sanitation to happen in T295168
@@ -226,7 +227,7 @@ class MetaHandler extends DOMHandler {
 			DOMCompat::getAttribute( $node, 'property' );
 		if ( $type && str_contains( $type, 'mw:PageProp/categorydefaultsort' ) ) {
 			if ( $otherNode instanceof Element
-				&& DOMCompat::nodeName( $otherNode ) === 'p'
+				&& DOMUtils::nodeName( $otherNode ) === 'p'
 				&& ( DOMDataUtils::getDataParsoid( $otherNode )->stx ?? null ) !== 'html'
 			) {
 				// Since defaultsort is outside the p-tag, we need 2 newlines

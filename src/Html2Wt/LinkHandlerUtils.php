@@ -6,7 +6,9 @@ namespace Wikimedia\Parsoid\Html2Wt;
 use stdClass;
 use UnexpectedValueException;
 use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\MediaStructure;
+use Wikimedia\Parsoid\Core\Sanitizer;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
 use Wikimedia\Parsoid\DOM\Text;
@@ -18,7 +20,6 @@ use Wikimedia\Parsoid\Html2Wt\ConstrainedText\WikiLinkText;
 use Wikimedia\Parsoid\Html2Wt\DOMHandlers\FallbackHTMLHandler;
 use Wikimedia\Parsoid\NodeData\DataParsoid;
 use Wikimedia\Parsoid\NodeData\TempData;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\PHPUtils;
@@ -47,17 +48,15 @@ class LinkHandlerUtils {
 		$tail = $dp->tail ?? '';
 		$prefix = $dp->prefix ?? '';
 
-		$tailLen = strlen( $tail );
-		if ( $tailLen && substr( $contentString, -$tailLen ) === $tail ) {
-			// strip the tail off the content
-			$contentString = substr( $contentString, 0, -$tailLen );
+		// Drop a tail or prefix that the content no longer has (T447532)
+		if ( $tail !== '' && str_ends_with( $contentString, $tail ) ) {
+			$contentString = substr( $contentString, 0, -strlen( $tail ) );
 		} else {
 			$tail = '';
 		}
 
-		$prefixLen = strlen( $prefix );
-		if ( $prefixLen && substr( $contentString, 0, $prefixLen ) === $prefix ) {
-			$contentString = substr( $contentString, $prefixLen );
+		if ( $prefix !== '' && str_starts_with( $contentString, $prefix ) ) {
+			$contentString = substr( $contentString, strlen( $prefix ) );
 		} else {
 			$prefix = '';
 		}
@@ -118,15 +117,27 @@ class LinkHandlerUtils {
 	private static function escapeLinkTarget( string $linkTarget, SerializerState $state ): stdClass {
 		// Entity-escape the content.
 		$linkTarget = Utils::escapeWtEntities( $linkTarget );
+		// Split fragment (the part after #) from target and test individually
+		[ $linkTarget, $hash ] = array_pad( preg_split( '/#/', $linkTarget, 2 ), 2, null );
+		// Is this a valid link?
+		// ('isValidLinkTarget' ignores fragments, so providing the split
+		// form is fine -- but '#foo' is also a valid link)
+		$validLink = ( $linkTarget === '' && $hash !== null ) ||
+			$state->getEnv()->isValidLinkTarget( $linkTarget );
+		if ( $validLink && $hash !== null ) {
+			// URL Encode the hash to ensure it is a valid wikilink
+			// (If this is not valid, it will be emitted as plain text,
+			// so we skip the encoding to keep it readable.)
+			$legal = $state->getEnv()->getSiteConfig()->legalTitleChars();
+			$hash = preg_replace_callback( '/[^' . $legal . ']/', static fn ( $m )=>urlencode( $m[0] ), $hash );
+		}
+		if ( $hash !== null ) {
+			$linkTarget = "{$linkTarget}#{$hash}";
+		}
 		return (object)[
 			'linkTarget' => $linkTarget,
 			// Is this an invalid link?
-			'invalidLink' => !$state->getEnv()->isValidLinkTarget( $linkTarget ) ||
-				// `isValidLinkTarget` omits fragments (the part after #) so,
-				// even though "|" is an invalid character, we still need to ensure
-				// it doesn't appear in there.  The percent encoded version is fine
-				// in the fragment, since it won't break the parse.
-				strpos( $linkTarget, '|' ) !== false,
+			'invalidLink' => !$validLink,
 		];
 	}
 
@@ -183,7 +194,6 @@ class LinkHandlerUtils {
 			'target' => null, // filled in below
 			'tail' => $dp->tail ?? '',
 			'prefix' => $dp->prefix ?? '',
-			'linkType' => null
 		];
 		$rtData->content = new stdClass;
 		$isIW = false;
@@ -227,7 +237,7 @@ class LinkHandlerUtils {
 		// handling code.)
 		if ( $rtData->type === 'mw:WikiLink' &&
 			( preg_match( '#^(\w+:)?//#', $rtData->href ) ||
-				substr( $rtData->origHref ?? '', 0, 1 ) === '/' )
+				str_starts_with( $rtData->origHref ?? '', '/' ) )
 		) {
 			$rtData->type = 'mw:ExtLink';
 		}
@@ -326,7 +336,7 @@ class LinkHandlerUtils {
 			// but gets percent encoded on the way out since it has special
 			// semantics in a url.  That will break the url we're serializing, so
 			// protect it.
-			strpos( $targetForQmarkCheck, '?' ) === false &&
+			!str_contains( $targetForQmarkCheck, '?' ) &&
 			// Ensure we have a valid link target, otherwise falling back to extlink
 			// is preferable, since it won't serialize as a link.
 			(
@@ -377,7 +387,7 @@ class LinkHandlerUtils {
 				if ( $rtData->type === 'mw:PageProp/Language' ) {
 					$targetValue = implode( ':', $interwikiMatch );
 					// Strip initial colon
-					if ( $targetValue[0] === ':' ) {
+					if ( str_starts_with( $targetValue, ':' ) ) {
 						$targetValue = substr( $targetValue, 1 );
 					}
 					$target['value'] = $targetValue;
@@ -438,7 +448,7 @@ class LinkHandlerUtils {
 	 * @return string
 	 */
 	private static function escapeExtLinkURL( string $urlStr ): string {
-		// this regexp is the negation of EXT_LINK_URL_CLASS in the PHP parser
+		// This regexp is the negation of the legacy parser's Parser::EXT_LINK_URL_CLASS
 		return preg_replace(
 			// IPv6 host names are bracketed with [].  Entity-decode these.
 			'!^([a-z][^:/]*:)?//&#x5B;([0-9a-f:.]+)&#x5D;(:\d|/|$)!iD',
@@ -468,15 +478,26 @@ class LinkHandlerUtils {
 		$linkTitle = $env->makeTitleFromText( $linkTarget );
 		$categoryNs = $env->getSiteConfig()->canonicalNamespaceId( 'category' );
 		$fileNs = $env->getSiteConfig()->canonicalNamespaceId( 'file' );
+		$linkHref = $linkData->href ?? '';
 
-		if ( ( $linkTitle->getNamespace() === $categoryNs || $linkTitle->getNamespace() === $fileNs ) &&
-			$linkData->type === 'mw:WikiLink' &&
-			$linkTarget[0] !== ':' ) {
-			// Escape category and file links
+		$isWikiLink = $linkData->type === 'mw:WikiLink';
+		$isCategoryOrFile = $linkTitle->getNamespace() === $categoryNs || $linkTitle->getNamespace() === $fileNs;
+		$hasSubpages = $env->getSiteConfig()->namespaceHasSubpages( $env->getContextTitle()->getNamespace() );
+		$isSlashPrefixedPage = str_starts_with( $linkTarget, '/' ) &&
+			str_starts_with( $linkHref, '/' ) &&
+			$hasSubpages;
+
+		// ensure interwiki links can't be confused with interlanguage links.
+		$isInterwikiLang = !empty( $linkData->isInterwikiLang ) && $linkData->type !== 'mw:PageProp/Language';
+
+		if (
+			$isWikiLink &&
+			( $linkTarget[0] !== ':' ) &&
+			( $isInterwikiLang || $isCategoryOrFile || $isSlashPrefixedPage )
+		) {
 			return ':' . $linkTarget;
-		} else {
-			return $linkTarget;
 		}
+		return $linkTarget;
 	}
 
 	/**
@@ -493,9 +514,10 @@ class LinkHandlerUtils {
 		$contentStr = self::getContentString( $node );
 
 		// First check if we can serialize as an URL link
+		$clean = static fn ( $s ) => Sanitizer::cleanUrl( $env->getSiteConfig(), $s, '' );
 		return ( $contentStr !== null && $contentStr !== '' ) &&
 			// Can we minimize this?
-			( $target['value'] === $contentStr || self::getHref( $env, $node ) === $contentStr ) &&
+			( $target['value'] === $clean( $contentStr ) || self::getHref( $env, $node ) === $clean( $contentStr ) ) &&
 			// protocol-relative url links not allowed in text
 			// (see autourl rule in peg tokenizer, T32269)
 			!str_starts_with( $contentStr, '//' ) && Utils::isProtocolValid( $contentStr, $env ) &&
@@ -510,7 +532,7 @@ class LinkHandlerUtils {
 	 * @return bool
 	 */
 	private static function hasAutoUrlTerminatingChars( string $url ): bool {
-		$sep = TokenizerUtils::getAutoUrlTerminatingChars( strpos( $url, '(' ) !== false );
+		$sep = TokenizerUtils::getAutoUrlTerminatingChars( str_contains( $url, '(' ) );
 		return str_contains( $sep, substr( $url, -1 ) );
 	}
 
@@ -597,21 +619,30 @@ class LinkHandlerUtils {
 				// if content == href this could be a simple link... eg [[Foo]].
 				// but if href is an absolute url with protocol, this won't
 				// work: [[http://example.com]] is not a valid simple link!
-				(
-					!$hrefHasProto &&
-					// Always compare against decoded uri because
-					// <a rel="mw:WikiLink" href="7%25 Solution">7%25 Solution</a></p>
-					// should serialize as [[7% Solution|7%25 Solution]]
-					(
-						$contentString === Utils::decodeURIComponent( $linkData->href ) ||
-						// normalize with underscores for comparison with href
-						$env->normalizedTitleKey( $contentString, true )
-							=== Utils::decodeURIComponent( $linkData->href )
-					)
-				);
+				( !$hrefHasProto &&
+					self::equivalentContentAndHref( $env, $contentString, $linkData->href ) );
 		}
 
 		return $canUseSimple;
+	}
+
+	private static function equivalentContentAndHref(
+		Env $env, string $content, string $href
+	): bool {
+		// Always compare against decoded uri because
+		// <a rel="mw:WikiLink" href="7%25 Solution">7%25 Solution</a></p>
+		// should serialize as [[7% Solution|7%25 Solution]]
+		$href = Utils::decodeURIComponent( $href );
+
+		return $content === $href ||
+			// Normalize with underscores for comparison with href
+			// Similar to makeLink that produces the href, normalizedTitleKey
+			// will return the getFullDBKey.  However, makeLink also calls
+			// Sanitizer::sanitizeTitleURI which does the encoding which we
+			// are undoing and also escapes the fragment, which the redundant
+			// str_replace mimics
+			str_replace( ' ', '_', $env->normalizedTitleKey( $content, true ) ?? '' )
+				=== $href;
 	}
 
 	/**
@@ -623,7 +654,6 @@ class LinkHandlerUtils {
 	private static function serializeAsWikiLink(
 		Element $node, SerializerState $state, stdClass $linkData
 	): void {
-		$contentParts = null;
 		$contentSrc = '';
 		$isPiped = false;
 		$needsEscaping = true;
@@ -711,7 +741,7 @@ class LinkHandlerUtils {
 						// in which case we don't want the ':'.
 						$nextNode = $node->nextSibling;
 						if ( !(
-							$nextNode instanceof Element && DOMCompat::nodeName( $nextNode ) === 'link' &&
+							$nextNode instanceof Element && DOMUtils::nodeName( $nextNode ) === 'link' &&
 							DOMUtils::hasRel( $nextNode, 'mw:PageProp/Category' ) &&
 							DOMCompat::getAttribute( $nextNode, 'href' ) === DOMCompat::getAttribute( $node, 'href' )
 						) ) {
@@ -739,21 +769,14 @@ class LinkHandlerUtils {
 						$linkTarget = $escapedTgt->linkTarget;
 					}
 				}
-				if ( !empty( $linkData->isInterwikiLang ) &&
-					$linkTarget[0] !== ':' &&
-					$linkData->type !== 'mw:PageProp/Language'
-				) {
-					// ensure interwiki links can't be confused with
-					// interlanguage links.
-					$linkTarget = ':' . $linkTarget;
-				}
 			}
 		} elseif ( self::isURLLink( $state->getEnv(), $node, $linkData )
 			/* && empty( $linkData->isInterwiki ) */
 		) {
 			// Uncomment the above check if we want [[wikipedia:Foo|http://en.wikipedia.org/wiki/Foo]]
 			// for '<a href="http://en.wikipedia.org/wiki/Foo">http://en.wikipedia.org/wiki/Foo</a>'
-			$linkData->linkType = 'mw:URLLink';
+			$state->emitChunk( new AutoURLLinkText( $node->textContent, $node ), $node );
+			return;
 		} else {
 			// Emit piped wikilink syntax
 			$isPiped = true;
@@ -807,10 +830,6 @@ class LinkHandlerUtils {
 				$linkTarget = self::addColonEscape( $env, $linkTarget, $linkData );
 			}
 		}
-		if ( $linkData->linkType === 'mw:URLLink' ) {
-			$state->emitChunk( new AutoURLLinkText( $node->textContent, $node ), $node );
-			return;
-		}
 
 		if ( !empty( $linkData->isRedirect ) ) {
 			// Drop duplicates
@@ -830,7 +849,6 @@ class LinkHandlerUtils {
 			$state->redirectText = 'unbuffered';
 		}
 
-		$pipedText = null;
 		if ( $escapedTgt && $escapedTgt->invalidLink ) {
 			// If the link target was invalid, instead of emitting an invalid link,
 			// omit the link and serialize just the content instead. But, log the
@@ -897,7 +915,7 @@ class LinkHandlerUtils {
 
 		$siteConfig = $state->getEnv()->getSiteConfig();
 
-		$pureHashMatch = substr( $urlStr, 0, 1 ) === '#';
+		$pureHashMatch = str_starts_with( $urlStr, '#' );
 		// Fully serialize the content
 		$contentStr = $state->serializeLinkChildrenToString(
 			$node,
@@ -906,8 +924,6 @@ class LinkHandlerUtils {
 
 		// serialize as auto-numbered external link
 		// [http://example.com]
-		$linktext = null;
-		$class = null;
 		// If it's just anchor text, serialize as an internal link.
 		if ( $pureHashMatch ) {
 			$class = WikiLinkText::class;
@@ -990,7 +1006,7 @@ class LinkHandlerUtils {
 			];
 
 			$isComplexLink = false;
-			foreach ( DOMUtils::attributes( $node ) as $name => $value ) {
+			foreach ( DOMCompat::attributes( $node ) as $name => $_value ) {
 				// XXX: Don't drop rel and class in every case once a tags are
 				// actually supported in the MW default config?
 				if ( !isset( $safeAttr[$name] ) ) {
@@ -1018,7 +1034,6 @@ class LinkHandlerUtils {
 			$hrefStr = self::escapeExtLinkURL( self::getHref( $env, $node ) );
 			$handler = [ $state->serializer->wteHandlers, 'aHandler' ];
 			$str = $state->serializeLinkChildrenToString( $node, $handler );
-			$chunk = null;
 			if ( !$hrefStr ) {
 				// Without an href, we just emit the string as text.
 				// However, to preserve targets for anchor links,
@@ -1143,7 +1158,6 @@ class LinkHandlerUtils {
 		};
 
 		// Try to identify the local title to use for the link.
-		$link = null;
 
 		$linkFromDataMw = WTSUtils::getAttrFromDataMw( $outerDMW, 'link', true );
 		if ( $linkFromDataMw !== null ) {
@@ -1228,7 +1242,7 @@ class LinkHandlerUtils {
 
 		// Ok, start assembling options, beginning with link & alt & lang
 		// Other media don't have links in output.
-		$linkCond = DOMCompat::nodeName( $elt ) === 'img';
+		$linkCond = DOMUtils::nodeName( $elt ) === 'img';
 		if ( $linkCond && $link ) {
 			// Check whether the link goes to the default place, in which
 			// case an explicit link tag isn't needed.
@@ -1249,7 +1263,7 @@ class LinkHandlerUtils {
 		}
 
 		// "alt" for non-image is handle below
-		$altCond = $alt['value'] !== null && DOMCompat::nodeName( $elt ) === 'img';
+		$altCond = $alt['value'] !== null && DOMUtils::nodeName( $elt ) === 'img';
 
 		// This loop handles media options which *mostly* correspond 1-1 with
 		// HTML attributes.  `img_$name` is the name of the media option,
@@ -1299,7 +1313,6 @@ class LinkHandlerUtils {
 		// can also be "extra" classes added by `img_class` as well.)
 		$classes = DOMCompat::getClassList( $outerElt );
 		$extra = []; // 'extra' classes
-		$val = null;
 
 		foreach ( $classes as $c ) {
 			switch ( $c ) {
@@ -1372,7 +1385,7 @@ class LinkHandlerUtils {
 		// `img_link` and `img_alt` are only surfaced as HTML attributes
 		// for image media. For all other media we treat them as set only
 		// from data-mw.
-		if ( DOMCompat::nodeName( $elt ) !== 'img' ) {
+		if ( DOMUtils::nodeName( $elt ) !== 'img' ) {
 			$mwParams[] = [ 'prop' => 'link', 'ck' => 'link', 'alias' => 'img_link' ];
 			$mwParams[] = [ 'prop' => 'alt', 'ck' => 'alt', 'alias' => 'img_alt' ];
 		}
@@ -1505,7 +1518,7 @@ class LinkHandlerUtils {
 					// present, a defined height for audio is ignored while parsing,
 					// so this only has the effect of modifying the width.
 					(
-						DOMCompat::nodeName( $elt ) !== 'audio' ||
+						DOMUtils::nodeName( $elt ) !== 'audio' ||
 						!DOMUtils::hasClass( $outerElt, 'mw-default-audio-height' )
 					)
 				) {

@@ -16,3 +16,5 @@ tools/*.js export-ignore
 # don't export-ignore the tests directory, because core mediawiki
 # wants to be able to run parserTests tests out of
 # vendor/wikimedia/parsoid/tests/
+
+bin/papyrus-smoke.sh text eol=lf

@@ -4,8 +4,6 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Config\Api;
 
-use Wikimedia\ScopedCallback;
-
 class ApiHelper {
 
 	/** @var string */
@@ -20,6 +18,9 @@ class ApiHelper {
 	/** @var bool|string */
 	private $writeToCache;
 
+	/** @var bool */
+	private $onlyCached;
+
 	/**
 	 * @param array $opts
 	 *  - apiEndpoint: (string) URL for api.php. Required.
@@ -30,6 +31,9 @@ class ApiHelper {
 	 *  - writeToCache: (bool|string) If present and truthy, writes successful
 	 *    network requests to `cacheDir` so they can be reused.  If set to
 	 *    the string 'pretty', prettifies the JSON returned before writing it.
+	 *  - onlyCached: (bool) If present and truthy, throws an error if a
+	 *    desired API request is not found in `cacheDir`, in order to avoid
+	 *    polluting benchmark results.
 	 */
 	public function __construct( array $opts ) {
 		if ( !isset( $opts['apiEndpoint'] ) ) {
@@ -39,6 +43,7 @@ class ApiHelper {
 
 		$this->cacheDir = $opts['cacheDir'] ?? null;
 		$this->writeToCache = $opts['writeToCache'] ?? false;
+		$this->onlyCached = $opts['onlyCached'] ?? false;
 
 		$this->curlopt = [
 			CURLOPT_USERAGENT => 'Papyrus Index (https://papyrus.bellcube.dev/)',
@@ -49,6 +54,10 @@ class ApiHelper {
 			CURLOPT_SAFE_UPLOAD => true,
 			CURLOPT_RETURNTRANSFER => true,
 		];
+		if ( $opts['apiToken'] ?? false ) {
+			$this->curlopt[CURLOPT_HTTPHEADER][] = 'Authorization: Bearer ' .
+				$opts['apiToken'];
+		}
 	}
 
 	/**
@@ -105,18 +114,28 @@ class ApiHelper {
 	}
 
 	private function makeCurlRequest( array $params ): string {
+		if ( $this->onlyCached ) {
+			throw new \RuntimeException( "Failed to find request in recorded cache." );
+		}
 		$ch = curl_init( $this->endpoint );
 		if ( !$ch ) {
 			throw new \RuntimeException( "Failed to open curl handle to $this->endpoint" );
 		}
-		$reset = new ScopedCallback( 'curl_close', [ $ch ] );
 
 		$params['format'] = 'json';
 		$params['formatversion'] ??= '2';
+		$retryAfter = null;
 
 		$opts = [
 			CURLOPT_POST => true,
 			CURLOPT_POSTFIELDS => $params,
+			CURLOPT_HEADERFUNCTION => static function ( $curl, $header_line ) use ( &$retryAfter ) {
+				[ $key, $value ] = array_pad( explode( ': ', $header_line, 2 ), 2, null );
+				if ( strtolower( $key ) === 'retry-after' ) {
+					$retryAfter = trim( $value );
+				}
+				return strlen( $header_line );
+			},
 		] + $this->curlopt;
 		if ( !curl_setopt_array( $ch, $opts ) ) {
 			throw new \RuntimeException( "Error setting curl options: " . curl_error( $ch ) );
@@ -129,11 +148,18 @@ class ApiHelper {
 		}
 
 		$code = curl_getinfo( $ch, CURLINFO_RESPONSE_CODE );
+		if ( $code === 429 && $retryAfter !== null ) {
+			# sigh, rate limits: retry once
+			$seconds = (int)$retryAfter;
+			error_log( "HTTP 429: Sleeping for $seconds seconds" );
+			sleep( $seconds );
+			return $this->makeCurlRequest( $params );
+			# Make sure you're using the --record options, and try using
+			# --apiToken (see https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits)
+		}
 		if ( $code !== 200 ) {
 			throw new \RuntimeException( "HTTP request failed: HTTP code $code" );
 		}
-
-		ScopedCallback::consume( $reset );
 
 		if ( !$res ) {
 			throw new \RuntimeException( "HTTP request failed: Empty response" );

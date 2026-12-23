@@ -26,6 +26,8 @@ class SiteConfig extends ApiSiteConfig {
 	/** @var array overrides parent-class server info */
 	private $serverData;
 
+	private array $wt2htmlLimitOverrides = [];
+
 	/** @var array overrides parent-class info */
 	public $allowedExternalImagePrefixes = [ '' ];
 
@@ -41,8 +43,15 @@ class SiteConfig extends ApiSiteConfig {
 	/** @var LoggerInterface */
 	public $suppressLogger;
 
-	/** If set, generate experimental Parsoid HTML v3 parser function output
-	 * Individual parser tests could change this
+	/**
+	 * If set, generate Parsoid v3 parser function output for all parser
+	 * functions, not just for the output of PFragmentHandlers.
+	 *
+	 * Individual parser tests can change this using:
+	 * ```
+	 * !!config
+	 * wgParsoidExperimentalParserFunctionOutput=true
+	 * ```
 	 */
 	public bool $v3pf;
 
@@ -73,7 +82,7 @@ class SiteConfig extends ApiSiteConfig {
 		return ParserHook::getParserTestConfigFileName();
 	}
 
-	public function reset() {
+	public function reset(): void {
 		parent::reset();
 
 		// adjust config to match that used for PHP tests
@@ -121,6 +130,12 @@ class SiteConfig extends ApiSiteConfig {
 		$this->externalLinkTarget = false;
 		$this->noFollowConfig = null;
 		$this->v3pf = false;
+
+		// reset wt2htmlLimit overrides
+		foreach ( $this->wt2htmlLimitOverrides as $limitName => $limitValue ) {
+			$this->wt2htmlLimits[$limitName] = $limitValue;
+		}
+		$this->wt2htmlLimitOverrides = [];
 	}
 
 	private function deleteNamespace( string $name ): void {
@@ -210,22 +225,12 @@ class SiteConfig extends ApiSiteConfig {
 
 	/** @inheritDoc */
 	public function getMWConfigValue( string $key ) {
-		switch ( $key ) {
-			case 'CiteResponsiveReferences':
-				return $this->responsiveReferences['enabled'];
-
-			case 'CiteResponsiveReferencesThreshold':
-				return $this->responsiveReferences['threshold'];
-
-			case 'ParsoidFragmentInput':
-				return false;
-
-			case 'ParsoidExperimentalParserFunctionOutput':
-				return $this->v3pf;
-
-			default:
-				return null;
-		}
+		return match ( $key ) {
+			'CiteResponsiveReferences' => $this->responsiveReferences['enabled'],
+			'CiteResponsiveReferencesThreshold' => $this->responsiveReferences['threshold'],
+			'ParsoidExperimentalParserFunctionOutput' => $this->v3pf,
+			default => null
+		};
 	}
 
 	public function setInterwikiMagic( bool $val ): void {
@@ -269,11 +274,11 @@ class SiteConfig extends ApiSiteConfig {
 	/**
 	 * Register an extension for use in parser tests
 	 * @param class-string<ExtensionModule> $extClass
-	 * @return callable a cleanup function to unregister this extension
+	 * @return callable():void a cleanup function to unregister this extension
 	 */
 	public function registerParserTestExtension( string $extClass ): callable {
 		$extId = $this->registerExtensionModule( $extClass );
-		return function () use ( $extId ) {
+		return function () use ( $extId ): void {
 			$this->unregisterExtensionModule( $extId );
 		};
 	}
@@ -307,8 +312,26 @@ class SiteConfig extends ApiSiteConfig {
 	 */
 	public function getNoFollowConfig(): array {
 		if ( $this->noFollowConfig === null ) {
-			$this->noFollowConfig = parent::getNoFollowConfig();
+			// Defaults for parser tests (not API values)
+			$this->noFollowConfig = [
+				'nofollow' => true,
+				'nsexceptions' => [],
+				'domainexceptions' => [ 'mediawiki.org' ],
+			];
 		}
 		return $this->noFollowConfig;
+	}
+
+	/**
+	 * Override for set limits for testing purposes
+	 * @param string $limitName overridden limit
+	 * @param int $newLimit new limit
+	 * @return void
+	 */
+	public function setWt2htmlLimit( string $limitName, int $newLimit ): void {
+		if ( !isset( $this->wt2htmlLimitOverrides[$limitName] ) ) {
+			$this->wt2htmlLimitOverrides[$limitName] = $this->wt2htmlLimits[$limitName];
+		}
+		$this->wt2htmlLimits[$limitName] = $newLimit;
 	}
 }

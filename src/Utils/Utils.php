@@ -4,6 +4,7 @@ declare( strict_types = 1 );
 namespace Wikimedia\Parsoid\Utils;
 
 use Psr\Log\LoggerInterface;
+use UtfNormal\Validator;
 use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\Bcp47Code\Bcp47CodeValue;
 use Wikimedia\Parsoid\Config\Env;
@@ -11,6 +12,8 @@ use Wikimedia\Parsoid\Config\SiteConfig;
 use Wikimedia\Parsoid\Core\DomSourceRange;
 use Wikimedia\Parsoid\Core\Sanitizer;
 use Wikimedia\Parsoid\NodeData\DataMw;
+use Wikimedia\Parsoid\NodeData\DataMwBody;
+use Wikimedia\Parsoid\NodeData\DataMwExtAttribs;
 use Wikimedia\Parsoid\Tokens\Token;
 use Wikimedia\Parsoid\Wikitext\Consts;
 
@@ -30,34 +33,12 @@ class Utils {
 	public const COMMENT_OR_WS_REGEXP = '/^(\s|' . self::COMMENT_REGEXP_FRAGMENT . ')*$/D';
 
 	/**
-	 * Strip Parsoid id prefix from aboutID
-	 *
-	 * @param string $aboutId aboud ID string
-	 * @return string
-	 */
-	public static function stripParsoidIdPrefix( string $aboutId ): string {
-		// 'mwt' is the prefix used for new ids
-		return preg_replace( '/^#?mwt/', '', $aboutId );
-	}
-
-	/**
 	 * Strip PHP namespace from the fully qualified class name
 	 * @param string $className
 	 * @return string
 	 */
-	public static function stripNamespace( string $className ): string {
+	public static function stripPHPNamespace( string $className ): string {
 		return preg_replace( '/.*\\\\/', '', $className );
-	}
-
-	/**
-	 * Check for Parsoid id prefix in an aboutID string
-	 *
-	 * @param string $aboutId aboud ID string
-	 * @return bool
-	 */
-	public static function isParsoidObjectId( string $aboutId ): bool {
-		// 'mwt' is the prefix used for new ids
-		return str_starts_with( $aboutId, '#mwt' );
 	}
 
 	/**
@@ -86,50 +67,6 @@ class Utils {
 	}
 
 	/**
-	 * Deep clones by default.
-	 * @param object|array $obj arrays or plain objects
-	 *    Tokens or DOM nodes shouldn't be passed in.
-	 *
-	 *    CAVEAT: It looks like debugging methods pass in arrays
-	 *    that can have DOM nodes. So, for debugging purposes,
-	 *    we handle top-level DOM nodes or DOM nodes embedded in arrays
-	 *    But, this will miserably fail if an object embeds a DOM node.
-	 *
-	 * @param bool $deepClone
-	 * @param bool $debug
-	 * @return object|array
-	 * @deprecated Use native PHP cloning and Utils::cloneArray when needed
-	 */
-	public static function clone( $obj, $deepClone = true, $debug = false ) {
-		if ( $debug ) {
-			if ( $obj instanceof \DOMNode ) {
-				return $obj->cloneNode( $deepClone );
-			}
-			if ( is_array( $obj ) ) {
-				if ( $deepClone ) {
-					return array_map(
-						static function ( $o ) {
-							// @phan-suppress-next-line PhanDeprecatedFunction
-							return Utils::clone( $o, true, true );
-						},
-						$obj
-					);
-				} else {
-					return $obj; // Copy-on-write cloning
-				}
-			}
-		}
-
-		if ( !$deepClone && is_object( $obj ) ) {
-			return clone $obj;
-		}
-
-		// FIXME, see T161647
-		// This will fail if $obj is (or embeds) a DOMNode
-		return unserialize( serialize( $obj ) );
-	}
-
-	/**
 	 * Extract the last *unicode* character of the string.
 	 * This might be more than one byte, if the last character
 	 * is non-ASCII.
@@ -146,7 +83,7 @@ class Utils {
 			return '';
 		}
 		$c = $str[--$idx];
-		while ( ( ord( $c ) & 0xC0 ) === 0x80 ) {
+		while ( ( ord( $c[0] ) & 0xC0 ) === 0x80 ) {
 			$c = $str[--$idx] . $c;
 		}
 		return $c;
@@ -159,16 +96,6 @@ class Utils {
 	 */
 	public static function isUniWord( string $s ): bool {
 		return preg_match( '#^\w#u', $s ) === 1;
-	}
-
-	/**
-	 * This should not be used.
-	 * @param string $txt URL to encode using PHP encoding
-	 * @return string
-	 */
-	public static function phpURLEncode( $txt ) {
-		// @phan-suppress-previous-line PhanPluginNeverReturnMethod
-		throw new \BadMethodCallException( 'Use urlencode( $txt ) instead' );
 	}
 
 	/**
@@ -473,15 +400,22 @@ class Utils {
 		$options = $extToken->getAttributeV( 'options' );
 		$defaultDataMw = new DataMw( [
 			'name' => $name,
-			// T367616: 'attrs' should be renamed to 'extAttrs'
-			'attrs' => (object)TokenUtils::kvToHash( $options ),
+			// Back-compat w/ existing DOM spec output: ensure 'extAttribs'
+			// exists even if there are no attributes.
+			'extAttribs' => new DataMwExtAttribs,
 		] );
+		foreach ( TokenUtils::kvToHash( $options ) as $name => $value ) {
+			// Explicit cast to string is needed here, since a numeric
+			// attribute name will get converted to 'int' when it is used
+			// as an array key.
+			$defaultDataMw->setExtAttrib( (string)$name, $value );
+		}
 		$extTagOffsets = $extToken->dataParsoid->extTagOffsets;
 		if ( $extTagOffsets->closeWidth !== 0 ) {
 			// If not self-closing...
-			$defaultDataMw->body = (object)[
-				'extsrc' => self::extractExtBody( $extToken ),
-			];
+			$defaultDataMw->body = new DataMwBody(
+				self::extractExtBody( $extToken ),
+			);
 		}
 		return $defaultDataMw;
 	}
@@ -705,5 +639,23 @@ class Utils {
 	 */
 	public static function isBcp47CodeEqual( Bcp47Code $a, Bcp47Code $b ): bool {
 		return strcasecmp( $a->toBcp47Code(), $b->toBcp47Code() ) === 0;
+	}
+
+	/**
+	 * Validates string for utf encoding. If check fails, string is being fixed and warning is being thrown,
+	 * if logger was provided
+	 *
+	 * @param string &$input reference to input, input is being fixed in case of invalid character.
+	 * @param LoggerInterface|null $warnLogger if provided, log is being generated
+	 */
+	public static function ensureValidUtf8( string &$input, ?LoggerInterface $warnLogger = null ): void {
+		// this is faster than Validator::cleanUp
+		if ( mb_check_encoding( $input, 'UTF-8' ) ) {
+			return;
+		}
+
+		$warnLogger?->warning( "Malformed utf-8 characters detected. Replacing." );
+
+		$input = Validator::cleanUp( $input );
 	}
 }

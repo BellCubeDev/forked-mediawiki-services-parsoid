@@ -9,26 +9,8 @@ use Wikimedia\Assert\UnreachableException;
 /**
  * This file contains Parsoid-independent PHP helper functions.
  * Over time, more functions can be migrated out of various other files here.
- * @module
  */
-
 class PHPUtils {
-	/**
-	 * Convert a counter to a Base64 encoded string.
-	 * Padding is stripped. /,+ are replaced with _,- respectively.
-	 * Warning: Max integer is 2^31 - 1 for bitwise operations.
-	 * @param int $n
-	 * @return string
-	 */
-	public static function counterToBase64( int $n ): string {
-		$str = '';
-		do {
-			$str = chr( $n & 0xff ) . $str;
-			$n >>= 8;
-		} while ( $n > 0 );
-		return rtrim( strtr( base64_encode( $str ), '+/', '-_' ), '=' );
-	}
-
 	/**
 	 * FIXME: Copied from FormatJson.php in core
 	 *
@@ -81,8 +63,8 @@ class PHPUtils {
 	/**
 	 * Convert array to associative array usable as a read-only Set.
 	 *
-	 * @param array $a
-	 * @return array
+	 * @param list<string> $a
+	 * @return array<string,true>
 	 */
 	public static function makeSet( array $a ): array {
 		return array_fill_keys( $a, true );
@@ -170,13 +152,10 @@ class PHPUtils {
 		} else {
 			$ss = substr( $s, $start, $length );
 		}
-		if ( $ss === false ) {
-			$ss = '';
-		}
-		if ( strlen( $ss ) === 0 ) {
+		if ( $ss === '' ) {
 			return $ss;
 		}
-		$firstChar = ord( $ss );
+		$firstChar = ord( $ss[0] );
 		Assert::invariant(
 			( $firstChar & 0xC0 ) !== 0x80,
 			'Bad UTF-8 at start of string'
@@ -326,9 +305,52 @@ class PHPUtils {
 			return;
 		}
 		ksort( $array );
-		foreach ( $array as $k => $v ) {
-			self::sortArray( $array[$k] );
+		foreach ( $array as &$v ) {
+			if ( is_array( $v ) ) {
+				self::sortArray( $v );
+			}
 		}
+	}
+
+	/**
+	 * Compare the contents of two arrays for equality, given a
+	 * equality comparison function for elements of the array.
+	 * Arrays are equal if they have the same size and element values
+	 * for equal keys are equal.
+	 *
+	 * For convenience, `null` can be passed in as well, and the function
+	 * only returns true if the other argument is also `null`.  This avoids
+	 * `null` checks in the caller in many cases.
+	 *
+	 * @param ?array $arrA
+	 * @param ?array $arrB
+	 * @param callable(mixed,mixed):bool $elementEquals A function to compare
+	 *  non-null elements of $arrA and $arrB for equality.
+	 * @return bool True if $arrA and $arrB are equal.
+	 */
+	public static function arrayEquals( ?array $arrA, ?array $arrB, callable $elementEquals ): bool {
+		if ( $arrA === null ) {
+			return $arrB === null;
+		}
+		if ( $arrB === null ) {
+			return false;
+		}
+		if ( count( $arrA ) !== count( $arrB ) ) {
+			return false;
+		}
+		foreach ( $arrA as $i => $elemA ) {
+			$elemB = $arrB[$i] ?? null;
+			if ( $elemA === null ) {
+				if ( $elemB !== null ) {
+					return false;
+				}
+			} elseif ( $elemB === null ) {
+				return false;
+			} elseif ( !( $elementEquals( $elemA, $elemB ) ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -344,7 +366,7 @@ class PHPUtils {
 	 * @see https://stackoverflow.com/questions/44587973/php-iterable-to-array-or-traversable
 	 * @see https://github.com/wmde/iterable-functions/blob/master/src/functions.php
 	 *
-	 * @phan-template T
+	 * @template T
 	 * @param iterable<T> $iterable
 	 * @return array<T>
 	 */
@@ -354,21 +376,6 @@ class PHPUtils {
 		}
 		'@phan-var \Traversable $iterable'; // @var \Traversable $iterable
 		return iterator_to_array( $iterable );
-	}
-
-	/**
-	 * Indicate that the code which calls this function is intended to be
-	 * unreachable.
-	 *
-	 * This is a workaround for T247093; this has been moved upstream
-	 * into wikimedia/assert.
-	 *
-	 * @param string $reason
-	 * @return never
-	 * @deprecated Just throw an UnreachableException instead.
-	 */
-	public static function unreachable( string $reason = "should never happen" ) {
-		throw new UnreachableException( $reason );
 	}
 
 	/**
@@ -407,6 +414,124 @@ class PHPUtils {
 		} else {
 			return $subject;
 		}
+	}
+
+	/**
+	 * @var array<string,true> Keys are regexes
+	 */
+	private static $deprecationFilters = [];
+
+	/**
+	 * Logs a warning that a deprecated feature was used.
+	 *
+	 * Where possible, SiteConfig::deprecated() should be used instead,
+	 * which will use similar capabilities in the host environment.
+	 *
+	 * @param string $function Feature that is deprecated.
+	 * @param string $version Version of Parsoid that the feature
+	 *  was deprecated in
+	 * @param int $callerOffset How far up the call stack is the original
+	 *  caller. 2 = function that called the function that called
+	 *  PHPUtils::deprecated()
+	 * @internal External code should use similar facilities in the host
+	 */
+	public static function deprecated( string $function, string $version, int $callerOffset = 2 ) {
+		$msg = "Use of $function was deprecated in Parsoid $version.";
+		$callerDescription = self::getCallerDescription( $callerOffset );
+		$callerFunc = $callerDescription['func'];
+
+		// Check to see if there already was a warning about this function
+		static $deprecationWarnings = [];
+		if ( isset( $deprecationWarnings[$msg][$callerFunc] ) ) {
+			return;
+		}
+		$deprecationWarnings[$msg][$callerFunc] = true;
+
+		$msg = self::formatCallerDescription( $msg, $callerDescription );
+
+		foreach ( self::$deprecationFilters as $filter => $ignore ) {
+			if ( preg_match( $filter, $msg ) ) {
+				return;
+			}
+		}
+
+		trigger_error( $msg, E_USER_DEPRECATED );
+	}
+
+	/**
+	 * Deprecation messages matching the supplied regex will be suppressed.
+	 * Use this to filter deprecation warnings when testing deprecated code.
+	 *
+	 * @param string $regex
+	 */
+	public static function filterDeprecationForTest(
+		string $regex
+	): void {
+		if ( !( defined( 'MW_PHPUNIT_TEST' ) || defined( 'MW_PARSER_TEST' ) ) ) {
+			throw new \LogicException( __METHOD__ . ' can only be used in tests' );
+		}
+		self::$deprecationFilters[$regex] = true;
+	}
+
+	/**
+	 * Clear all deprecation filters.
+	 */
+	public static function clearDeprecationFilters() {
+		self::$deprecationFilters = [];
+	}
+
+	// The below two methods are copied verbatim from MWDebug.php in
+	// MediaWiki.  They probably don't have to be carefully synchronized,
+	// because when we're running in integrated mode SiteConfig::deprecated()
+	// will be overridden to use wfDeprecated in the integrated MediaWiki.
+
+	/**
+	 * Get an array describing the calling function at a specified offset.
+	 *
+	 * @param int $callerOffset How far up the callstack is the original
+	 *    caller. 0 = function that called getCallerDescription()
+	 * @return array Array with two keys: 'file' and 'func'
+	 */
+	private static function getCallerDescription( $callerOffset ) {
+		$callers = function_exists( 'debug_backtrace' ) ? debug_backtrace() : [];
+
+		if ( isset( $callers[$callerOffset] ) ) {
+			$callerfile = $callers[$callerOffset];
+			if ( isset( $callerfile['file'] ) && isset( $callerfile['line'] ) ) {
+				$file = $callerfile['file'] . ' at line ' . $callerfile['line'];
+			} else {
+				$file = '(internal function)';
+			}
+		} else {
+			$file = '(unknown location)';
+		}
+
+		if ( isset( $callers[$callerOffset + 1] ) ) {
+			$callerfunc = $callers[$callerOffset + 1];
+			$func = '';
+			if ( isset( $callerfunc['class'] ) ) {
+				$func .= $callerfunc['class'] . '::';
+			}
+			if ( isset( $callerfunc['function'] ) ) {
+				$func .= $callerfunc['function'];
+			}
+		} else {
+			$func = 'unknown';
+		}
+
+		return [ 'file' => $file, 'func' => $func ];
+	}
+
+	/**
+	 * Append a caller description to an error message
+	 *
+	 * @param string $msg
+	 * @param array $caller Caller description from getCallerDescription()
+	 * @return string
+	 */
+	private static function formatCallerDescription( $msg, $caller ) {
+		// When changing this, update the below parseCallerDescription() method  as well.
+		return $msg . ' [Called from ' . $caller['func'] . ' in ' . $caller['file'] . ']';
 	}
 
 }

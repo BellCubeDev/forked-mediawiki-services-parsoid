@@ -9,28 +9,28 @@ use Composer\Semver\Semver;
 use InvalidArgumentException;
 use LogicException;
 use Wikimedia\Assert\Assert;
-use Wikimedia\Bcp47Code\Bcp47Code;
 use Wikimedia\Parsoid\Config\DataAccess;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Config\PageConfig;
 use Wikimedia\Parsoid\Config\SiteConfig;
 use Wikimedia\Parsoid\Config\StubMetadataCollector;
 use Wikimedia\Parsoid\Core\ContentMetadataCollector;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomPageBundle;
-use Wikimedia\Parsoid\Core\PageBundle;
+use Wikimedia\Parsoid\Core\HtmlPageBundle;
 use Wikimedia\Parsoid\Core\ResourceLimitExceededException;
 use Wikimedia\Parsoid\Core\SelectiveUpdateData;
 use Wikimedia\Parsoid\DOM\Document;
 use Wikimedia\Parsoid\Ext\ParsoidExtensionAPI;
-use Wikimedia\Parsoid\Language\LanguageConverter;
 use Wikimedia\Parsoid\Logger\LintLogger;
+use Wikimedia\Parsoid\Mocks\MockSiteConfig;
 use Wikimedia\Parsoid\Utils\ComputeSelectiveStats;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
 use Wikimedia\Parsoid\Utils\DOMUtils;
+use Wikimedia\Parsoid\Utils\Histogram;
+use Wikimedia\Parsoid\Utils\PHPUtils;
 use Wikimedia\Parsoid\Utils\Timing;
-use Wikimedia\Parsoid\Utils\Utils;
 use Wikimedia\Parsoid\Wt2Html\DOM\Processors\AddRedLinks;
 use Wikimedia\Parsoid\Wt2Html\DOM\Processors\ConvertOffsets;
 
@@ -52,12 +52,14 @@ class Parsoid {
 
 	/** @var DataAccess */
 	private $dataAccess;
+	private Histogram $histogram;
 
 	public function __construct(
 		SiteConfig $siteConfig, DataAccess $dataAccess
 	) {
 		$this->siteConfig = $siteConfig;
 		$this->dataAccess = $dataAccess;
+		$this->histogram = new Histogram( $this->siteConfig );
 	}
 
 	/**
@@ -73,7 +75,7 @@ class Parsoid {
 				// handle the null return value as gracefully as
 				// possible for safety."
 				'null';
-		} catch ( \Throwable $t ) {
+		} catch ( \Throwable ) {
 			// Belt-and-suspenders protection against parts of the composer
 			// runtime API being absent in production.
 			return 'error';
@@ -93,12 +95,9 @@ class Parsoid {
 	 * the supplied version, when interpreted with semver caret semantics.
 	 * This will allow us to make backwards compatible changes, without the need
 	 * for clients to bump the version in their headers all the time.
-	 *
-	 * @param string $version
-	 * @return string|null
 	 */
-	public static function resolveContentVersion( string $version ) {
-		foreach ( self::AVAILABLE_VERSIONS as $i => $a ) {
+	public static function resolveContentVersion( string $version ): ?string {
+		foreach ( self::AVAILABLE_VERSIONS as $a ) {
 			if ( Semver::satisfies( $a, "^{$version}" ) &&
 				// The section wrapping in 1.6.x should have induced a major
 				// version bump, since it requires upgrading clients to
@@ -110,15 +109,6 @@ class Parsoid {
 			}
 		}
 		return null;
-	}
-
-	/**
-	 * Determine if language conversion is enabled, aka if the optional
-	 * wikimedia/langconv library is installed.
-	 * @return bool True if the wikimedia/langconv library is available
-	 */
-	public static function supportsLanguageConversion(): bool {
-		return class_exists( '\Wikimedia\LangConv\ReplacementMachine' );
 	}
 
 	private function setupCommonOptions( array $options ): array {
@@ -135,12 +125,6 @@ class Parsoid {
 		if ( isset( $options['debugFlags'] ) ) {
 			$envOptions['debugFlags'] = $options['debugFlags'];
 		}
-		if ( !empty( $options['htmlVariantLanguage'] ) ) {
-			$envOptions['htmlVariantLanguage'] = $options['htmlVariantLanguage'];
-		}
-		if ( !empty( $options['wtVariantLanguage'] ) ) {
-			$envOptions['wtVariantLanguage'] = $options['wtVariantLanguage'];
-		}
 		if ( isset( $options['logLevels'] ) ) {
 			$envOptions['logLevels'] = $options['logLevels'];
 		}
@@ -154,7 +138,7 @@ class Parsoid {
 	 * @param ContentMetadataCollector $metadata
 	 * @param array $options See wikitext2html.
 	 * @param ?SelectiveUpdateData $selparData See wikitext2html.
-	 * @return array{0:Env,1:Document,2:?string}
+	 * @return list{Env,Document,?string}
 	 *  The returned document is in "prepared and loaded" form.
 	 */
 	private function parseWikitext(
@@ -179,14 +163,16 @@ class Parsoid {
 		if ( isset( $options['linterOverrides'] ) ) {
 			$envOptions['linterOverrides'] = $options['linterOverrides'];
 		}
-		$envOptions['skipLanguageConversionPass'] =
-			$options['skipLanguageConversionPass'] ?? false;
-
+		$envOptions['nativeTemplateExpansion'] =
+			$options['nativeTemplateExpansion'] ?? false;
 		$env = new Env(
 			$this->siteConfig, $pageConfig, $this->dataAccess, $metadata, $envOptions
 		);
+		// XXX: T405759 Frame::getSource() is deprecated; this resource bump
+		// should probably be done elsewhere, like at the start of the parser
+		// pipeline where we have a $wikitext string.
 		if ( !$env->compareWt2HtmlLimit(
-			'wikitextSize', strlen( $env->topFrame->getSrcText() )
+			'wikitextSize', strlen( $env->topFrame->getSource()->getSrcText() )
 		) ) {
 			throw new ResourceLimitExceededException(
 				"wt2html: wikitextSize limit exceeded"
@@ -201,7 +187,7 @@ class Parsoid {
 			// be returning plain/stored docs here.  Prepare and load them
 			// for consistency.
 			$dpb = new DomPageBundle( $doc );
-			$doc = $dpb->toDom();
+			$doc = $dpb->toDom( siteConfig: $this->siteConfig );
 		}
 		return [ $env, $doc, $contentmodel ];
 	}
@@ -220,9 +206,6 @@ class Parsoid {
 	 *   'contentmodel'         => (string|null) The content model of the input.
 	 *   'offsetType'           => (string) ucs2, char, byte are valid values
 	 *                                      what kind of source offsets should be emitted?
-	 *   'skipLanguageConversionPass'  => (bool) Skip the language variant conversion pass (defaults to false)
-	 *   'htmlVariantLanguage'  => (Bcp47Code) If non-null, the language variant used for Parsoid HTML.
-	 *   'wtVariantLanguage'    => (Bcp47Code) If non-null, the language variant used for wikitext.
 	 *   'logLinterData'        => (bool) Should we log linter data if linting is enabled?
 	 *   'linterOverrides'      => (array) Override the site linting configs.
 	 *   // Debugging options, not for use in production
@@ -243,14 +226,14 @@ class Parsoid {
 	 *                             update, and could even be from a "newer"
 	 *                             revision (if this is a render of an old
 	 *                             revision).
-	 *   'previousOutput'       => (?PageBundle) output of the prior parse of
+	 *   'previousOutput'       => (?HtmlPageBundle) output of the prior parse of
 	 *                             'previousInput'
 	 * ]
 	 * @param ?array &$headers
 	 * @param ?ContentMetadataCollector $metadata Pass in a CMC in order to
 	 *  collect and retrieve metadata about the parse.
 	 * @param ?SelectiveUpdateData $selparData
-	 * @return PageBundle|string
+	 * @return HtmlPageBundle|string
 	 */
 	public function wikitext2html(
 		PageConfig $pageConfig, array $options = [], ?array &$headers = null,
@@ -267,7 +250,7 @@ class Parsoid {
 			'outputContentVersion' => $env->getOutputContentVersion(),
 			'useFragmentBank' => $options['useFragmentBank'] ?? false,
 			'idIndex' => $env->pageBundle ?
-				DOMDataUtils::usedIdIndex( $env, $doc ) : null,
+				DOMDataUtils::usedIdIndex( $env->getSiteConfig(), $doc ) : null,
 		] );
 		$parseTimeMs = $parseTiming->end();
 
@@ -279,13 +262,13 @@ class Parsoid {
 			( new LintLogger( $env ) )->logLintOutput();
 		}
 
-		$headers = DOMUtils::findHttpEquivHeaders( $doc );
+		$headers = self::pageBundleHeaders( $env );
 		$body_only = !empty( $options['body_only'] );
 		$node = $body_only ? DOMCompat::getBody( $doc ) : $doc;
 
 		if ( $env->pageBundle ) {
 			$out = [
-				'pb' => PageBundle::fromDomPageBundle( $env->pageBundle, [
+				'pb' => HtmlPageBundle::fromDomPageBundle( $env->pageBundle, [
 					'body_only' => $body_only,
 					'contentversion' => $env->getOutputContentVersion(),
 					'headers' => $headers,
@@ -313,16 +296,11 @@ class Parsoid {
 		}
 	}
 
-	/**
-	 *
-	 */
 	private function recordParseMetrics(
 		Env $env, float $parseTimeMs,
 		array $out, ?array $headers, string $contentmodel,
 		array $options
-	) {
-		$metrics = $this->siteConfig->metrics();
-
+	): void {
 		$pageConfig = $env->getPageConfig();
 
 		// This is somewhat suspect because ParsoidHandler::tryToCreatePageConfig
@@ -341,9 +319,6 @@ class Parsoid {
 		if ( Semver::satisfies(
 			$env->getOutputContentVersion(), '!=' . self::defaultHTMLVersion()
 		) ) {
-			if ( $metrics ) {
-				$metrics->increment( 'entry.wt2html.parse.version.notdefault' );
-			}
 			$version = 'non-default';
 		}
 
@@ -352,17 +327,26 @@ class Parsoid {
 			'version' => $version
 		] );
 
+		// TODO: Remove fake timing after migration to histogram is complete
 		// @phan-suppress-next-line PhanDeprecatedFunction
-		$timing = Timing::fakeTiming( $this->siteConfig, strlen( $pageConfig->getPageMainContent() ), false );
+		$inSize = $pageConfig->getPageMainContent();
+		$timing = Timing::fakeTiming( $this->siteConfig, strlen( $inSize ), false );
 		$timing->end(
 			"entry.wt2html.{$mstr}.size.input",
+			"legacy_wt2html_size_input_bytes",
+			[ "type" => $mstr ]
+		);
+		$this->histogram->observe(
 			"wt2html_size_input_bytes",
+			strlen( $inSize ),
 			[ "type" => $mstr ]
 		);
 
 		$outSize = strlen( $out['html'] );
+		// TODO: Remove fake timing after migration to histogram is complete
 		$timing = Timing::fakeTiming( $this->siteConfig, $outSize, false );
-		$timing->end( "entry.wt2html.{$mstr}.size.output", "wt2html_size_output_bytes", [ "type" => $mstr ] );
+		$timing->end( "entry.wt2html.{$mstr}.size.output", "legacy_wt2html_size_output_bytes", [ "type" => $mstr ] );
+		$this->histogram->observe( "wt2html_size_output_bytes", $outSize, [ "type" => $mstr ] );
 
 		if ( $parseTimeMs > 10 && $outSize > 100 ) {
 			// * Don't bother with this metric for really small parse times
@@ -375,13 +359,16 @@ class Parsoid {
 			// NOTE: This is slightly misleading since there are fixed costs
 			// for generating output like the <head> section and should be factored in,
 			// but this is good enough for now as a useful first degree of approxmation.
+
+			// TODO: Remove fake timing after migration to histogram is complete
 			$msPerKB = $parseTimeMs * 1024 / $outSize;
 			$timing = Timing::fakeTiming( $this->siteConfig, $msPerKB );
 			$timing->end(
 				'entry.wt2html.timePerKB',
-				'wt2html_msPerKB',
+				'legacy_wt2html_msPerKB',
 				[]
 			);
+			$this->histogram->observe( 'wt2html_msPerKB', $msPerKB );
 		}
 
 		// Expensive analyses: sampleStats is randomly sampled will not be
@@ -394,9 +381,10 @@ class Parsoid {
 		try {
 			// create new page bundle for this computation to ensure we
 			// don't inadvertently corrupt the main document result.
-			$newPb = new PageBundle(
+			$newPb = new HtmlPageBundle(
 				$out['html'],
 				$out['pb']->parsoid ?? null, $out['pb']->mw ?? null,
+				$out['pb']->counters ?? null,
 				$env->getOutputContentVersion(),
 				$headers,
 				$contentmodel
@@ -446,7 +434,7 @@ class Parsoid {
 	 * Serialize DOM to wikitext.
 	 *
 	 * @param PageConfig $pageConfig
-	 * @param Document|PageBundle|DomPageBundle $doc This is either a page
+	 * @param Document|HtmlPageBundle|DomPageBundle $doc This is either a page
 	 *   bundle or a "naive" DOM without special handling of
 	 *   data-parsoid/data-mw etc.  A naive DOM can either be in "single
 	 *   document" form (data attributes in an element in the <head>) or in
@@ -458,8 +446,6 @@ class Parsoid {
 	 *   'offsetType'          => (string) ucs2, char, byte are valid values
 	 *                                     what kind of source offsets are present in the HTML?
 	 *   'contentmodel'        => (string|null) The content model of the input.
-	 *   'htmlVariantLanguage' => (Bcp47Code) If non-null, the language variant used for Parsoid HTML.
-	 *   'wtVariantLanguage'   => (Bcp47Code) If non-null, the language variant used for wikitext.
 	 *   'traceFlags'          => (array) associative array with tracing options
 	 *   'dumpFlags'           => (array) associative array with dump options
 	 *   'debugFlags'          => (array) associative array with debug options
@@ -473,15 +459,17 @@ class Parsoid {
 		PageConfig $pageConfig, $doc, array $options = [],
 		?SelectiveUpdateData $selserData = null
 	): string {
-		Assert::invariant(
-			!DOMDataUtils::isPrepared( $doc ),
-			"document should not be already prepared"
-		);
+		if ( $doc instanceof Document ) {
+			Assert::invariant(
+				!DOMDataUtils::isPreparedAndLoaded( $doc ),
+				"document should not be already prepared and loaded"
+			);
+		}
 		$envOptions = $this->setupCommonOptions( $options );
 		if ( isset( $options['inputContentVersion'] ) ) {
 			$envOptions['inputContentVersion'] = $options['inputContentVersion'];
 		}
-		$envOptions['topLevelDoc'] = self::prepareAndLoadDocOrBundle( $doc );
+		$envOptions['topLevelDoc'] = self::prepareAndLoadDocOrBundle( $doc, $this->siteConfig );
 		$metadata = new StubMetadataCollector( $this->siteConfig );
 		$env = new Env(
 			$this->siteConfig, $pageConfig, $this->dataAccess, $metadata, $envOptions
@@ -500,25 +488,17 @@ class Parsoid {
 		return $wikitext;
 	}
 
-	/**
-	 *
-	 */
 	private function recordSerializationMetrics(
 		array $options, float $serialTime, string $wikitext
-	) {
+	): void {
 		$siteConfig = $this->siteConfig;
-		$metrics = $siteConfig->metrics();
-
 		$htmlSize = $options['htmlSize'] ?? 0;
 		$timing = Timing::fakeTiming( $this->siteConfig, $htmlSize, false );
-		$timing->end( 'entry.html2wt.size.input', 'html2wt_size_input_bytes' );
+		// TODO: Remove fake timing after migration to histogram is complete
+		$timing->end( 'entry.html2wt.size.input', 'legacy_html2wt_size_input_bytes' );
+		$this->histogram->observe( 'html2wt_size_input_bytes', $htmlSize );
 
 		if ( isset( $options['inputContentVersion'] ) ) {
-			if ( $metrics ) {
-				$metrics->increment(
-					'entry.html2wt.original.version.' . $options['inputContentVersion']
-				);
-			}
 			$this->siteConfig->incrementCounter(
 				'html2wt_original_version',
 				[ 'input_content_version' => $options['inputContentVersion'] ]
@@ -529,18 +509,22 @@ class Parsoid {
 		$timing->end( 'entry.html2wt.total', 'html2wt_total_seconds', [] );
 
 		$timing = Timing::fakeTiming( $this->siteConfig, strlen( $wikitext ), false );
-		$timing->end( 'entry.html2wt.size.output', 'html2wt_size_output_bytes', [] );
+		// TODO: Remove fake timing after migration to histogram is complete
+		$timing->end( 'entry.html2wt.size.output', 'legacy_html2wt_size_output_bytes', [] );
+		$this->histogram->observe( 'html2wt_size_output_bytes', strlen( $wikitext ) );
 
 		if ( $htmlSize ) {  // Avoid division by zero
 			// NOTE: the name timePerInputKB is misleading, since $htmlSize is
 			//       in characters, not bytes.
 			$msPerKB = $serialTime * 1024 / $htmlSize;
+			// TODO: Remove fake timing after migration to histogram is complete
 			$timing = Timing::fakeTiming( $this->siteConfig, $msPerKB );
 			$timing->end(
 				'entry.html2wt.timePerInputKB',
-				'html2wt_msPerKB',
+				'legacy_html2wt_msPerKB',
 				[]
 			);
+			$this->histogram->observe( 'html2wt_msPerKB', $msPerKB );
 		}
 	}
 
@@ -563,7 +547,7 @@ class Parsoid {
 	}
 
 	/**
-	 * Update the supplied PageBundle based on the `$update` type.
+	 * Update the supplied HtmlPageBundle based on the `$update` type.
 	 *
 	 *   'convertoffsets': Convert offsets between formats (byte, char, ucs2)
 	 *   'redlinks': Refreshes the classes of known, missing, etc. links.
@@ -573,17 +557,17 @@ class Parsoid {
 	 *
 	 * @param PageConfig $pageConfig
 	 * @param string $update 'redlinks'|'variant'
-	 * @param PageBundle|DomPageBundle $pb
+	 * @param HtmlPageBundle|DomPageBundle $pb
 	 * @param array $options
-	 * @return PageBundle
+	 * @return HtmlPageBundle
 	 */
 	public function pb2pb(
 		PageConfig $pageConfig, string $update, $pb,
 		array $options = []
-	): PageBundle {
+	): HtmlPageBundle {
 		$envOptions = [
 			'pageBundle' => true,
-			'topLevelDoc' => self::prepareAndLoadDocOrBundle( $pb ),
+			'topLevelDoc' => self::prepareAndLoadDocOrBundle( $pb, $this->siteConfig ),
 		];
 		$metadata = new StubMetadataCollector( $this->siteConfig );
 		$env = new Env(
@@ -591,18 +575,28 @@ class Parsoid {
 		);
 		$doc = $env->getTopLevelDoc();
 
+		// NOTE: When $doc is prepared (with eager loading of attributes),
+		// 'parsoid' and 'mw' attributes are stashed in DataBag, and the
+		// 'annotation' and 'transclusion' counters in DataBag are also
+		// initialized. But $pb->counters['nodedata'] is not, because it
+		// is in encoded base64 form.
+		//
+		// FIXME: We should ideally be initializing $env->pageBundle
+		// from $pb in self::prepareAndLoadDocOrBundle, but it needs
+		// a bunch of code rejiggering in this file and in Env. That will
+		// be a followup refactoring when we work on lazy loading.
+		if ( isset( $pb->counters['nodedata'] ) ) {
+			$env->pageBundle->counters['nodedata'] = $pb->counters['nodedata'];
+		}
+
 		switch ( $update ) {
 			case 'convertoffsets':
 				// This method also calls Env::setCurrentOffsetType, which
-				// is used by PageBundle::fromDomPageBundle() below to set
+				// is used by HtmlPageBundle::fromDomPageBundle() below to set
 				// 'offsetType' in the 'parsoid' property of the page bundle
 				ContentUtils::convertOffsets(
 					$env, $doc, $options['inputOffsetType'], $options['outputOffsetType']
 				);
-				if ( isset( $pb->parsoid['counter'] ) ) {
-					$internalPB = $env->pageBundle;
-					$internalPB->parsoid['counter'] = $pb->parsoid['counter'];
-				}
 				break;
 
 			case 'redlinks':
@@ -610,46 +604,6 @@ class Parsoid {
 					$env, $doc, $env->getRequestOffsetType(), 'byte'
 				);
 				( new AddRedLinks() )->run( $env, DOMCompat::getBody( $doc ) );
-				( new ConvertOffsets() )->run( $env, DOMCompat::getBody( $doc ), [], true );
-				break;
-
-			case 'variant':
-				ContentUtils::convertOffsets(
-					$env, $doc, $env->getRequestOffsetType(), 'byte'
-				);
-
-				// Note that `maybeConvert` could still be a no-op, in case the
-				// __NOCONTENTCONVERT__ magic word is present, or the htmlVariant
-				// is a base language code or otherwise invalid.
-				$hasWtVariant = $options['variant']['wikitext'] ??
-					// Deprecated name for this option:
-					$options['variant']['source'] ?? false;
-				LanguageConverter::maybeConvert(
-					$env, $doc,
-					Utils::mwCodeToBcp47(
-						$options['variant']['html'] ??
-						// Deprecated name for this option:
-						$options['variant']['target'],
-						// Be strict in what we accept.
-						true, $this->siteConfig->getLogger()
-					),
-					$hasWtVariant ?
-					Utils::mwCodeToBcp47(
-						$options['variant']['wikitext'] ??
-						// Deprecated name for this option:
-						$options['variant']['source'],
-						// Be strict in what we accept.
-						true, $this->siteConfig->getLogger()
-					) : null
-				);
-
-				// NOTE: Keep this in sync with code in core's LanguageVariantConverter
-				// Update content-language and vary headers.
-				DOMUtils::addHttpEquivHeaders( $doc, [
-					'content-language' => $env->htmlContentLanguageBcp47()->toBcp47Code(),
-					'vary' => $env->htmlVary()
-				] );
-
 				( new ConvertOffsets() )->run( $env, DOMCompat::getBody( $doc ), [], true );
 				break;
 
@@ -662,14 +616,14 @@ class Parsoid {
 				'storeInPageBundle' => $env->pageBundle,
 				'outputContentVersion' => $env->getOutputContentVersion(),
 				'idIndex' => $env->pageBundle ?
-					DOMDataUtils::usedIdIndex( $env, $doc ) : null,
+					DOMDataUtils::usedIdIndex( $env->getSiteConfig(), $doc ) : null,
 			]
 		);
-		return PageBundle::fromDomPageBundle( $env->pageBundle, [
+		return HtmlPageBundle::fromDomPageBundle( $env->pageBundle, [
 			'body_only' => !empty( $options['body_only'] ),
 			// Prefer the passed in version, since this was just a transformation
-			'contentversion' => $pb->version ?? $env->getOutputContentVersion(),
-			'headers' => DOMUtils::findHttpEquivHeaders( $doc ),
+			'contentversion' => $pb->getContentVersion() ?? $env->getOutputContentVersion(),
+			'headers' => self::pageBundleHeaders( $env ),
 			// Prefer the passed in content model
 			'contentmodel' => $pb->contentmodel ?? $pageConfig->getContentModel(),
 			'offsetType' => $env->getCurrentOffsetType(),
@@ -703,17 +657,21 @@ class Parsoid {
 	 * Downgrade a document to an older content version.
 	 *
 	 * @param string[] $dg Value returned by findDowngrade().
-	 * @param PageBundle $pageBundle
+	 * @param HtmlPageBundle $pageBundle
 	 */
 	public static function downgrade(
-		array $dg, PageBundle $pageBundle
+		array $dg, HtmlPageBundle $pageBundle, ?SiteConfig $siteConfig = null
 	): void {
+		if ( $siteConfig === null ) {
+			PHPUtils::deprecated( __METHOD__ . ' without siteConfig', '0.23' );
+			$siteConfig = new MockSiteConfig( [] );
+		}
 		foreach ( self::DOWNGRADES as [ 'from' => $dgFrom, 'to' => $dgTo, 'func' => $dgFunc ] ) {
 			if ( $dg['from'] === $dgFrom && $dg['to'] === $dgTo ) {
-				self::$dgFunc( $pageBundle );
+				self::$dgFunc( $pageBundle, $siteConfig );
 
 				// FIXME: Maybe this resolve should just be part of the $dg
-				$pageBundle->version = self::resolveContentVersion( $dg['to'] );
+				$pageBundle->setContentVersion( self::resolveContentVersion( $dg['to'] ) );
 
 				// FIXME: Maybe this should be a helper to avoid the rt
 				$doc = DOMUtils::parseHTML( $pageBundle->html );
@@ -721,7 +679,7 @@ class Parsoid {
 				$meta = DOMCompat::querySelector( $doc,
 					'meta[property="mw:htmlVersion"], meta[property="mw:html:version"]' );
 				if ( $meta ) {
-					$meta->setAttribute( 'content', $pageBundle->version );
+					$meta->setAttribute( 'content', $pageBundle->getContentVersion() );
 					$pageBundle->html = ContentUtils::toXML( $doc );
 				}
 
@@ -734,41 +692,22 @@ class Parsoid {
 	}
 
 	/**
-	 * Check if language variant conversion is implemented for a language
-	 *
-	 * @internal FIXME: Remove once Parsoid's language variant work is completed
-	 * @param PageConfig $pageConfig
-	 * @param Bcp47Code $htmlVariant Variant language to check
-	 * @return bool
-	 */
-	public function implementsLanguageConversionBcp47( PageConfig $pageConfig, Bcp47Code $htmlVariant ): bool {
-		// Hardcode disable zh lang conversion support since Parsoid's
-		// implementation is incomplete and not performant (T346657).
-		if ( $pageConfig->getPageLanguageBcp47()->toBcp47Code() === 'zh' ) {
-			return false;
-		}
-
-		$metadata = new StubMetadataCollector( $this->siteConfig );
-		$env = new Env( $this->siteConfig, $pageConfig, $this->dataAccess, $metadata );
-		return LanguageConverter::implementsLanguageConversionBcp47( $env, $htmlVariant );
-	}
-
-	/**
 	 * Downgrade the given document and pagebundle from 999.x to 2.x.
 	 *
-	 * @param PageBundle $pageBundle
+	 * @param HtmlPageBundle $pageBundle
 	 */
-	private static function downgrade999to2( PageBundle $pageBundle ) {
+	private static function downgrade999to2( HtmlPageBundle $pageBundle, SiteConfig $siteConfig ): void {
 		// Effectively, skip applying data-parsoid.  Note that if we were to
 		// support a pb2html downgrade, we'd need to apply the full thing,
 		// but that would create complications where ids would be left behind.
-		// See the comment in around `DOMDataUtils::applyPageBundle`
-		$newPageBundle = new PageBundle(
+		// See the doc comment for `DomPageBundle::apply()`
+		$newHtmlPageBundle = new HtmlPageBundle(
 			$pageBundle->html,
 			null,
-			$pageBundle->mw
+			$pageBundle->mw,
+			$pageBundle->counters
 		);
-		$pageBundle->html = $newPageBundle->toInlineAttributeHtml();
+		$pageBundle->html = $newHtmlPageBundle->toInlineAttributeHtml( siteConfig: $siteConfig );
 
 		// Now, modify the pagebundle to the expected form.  This is important
 		// since, at least in the serialization path, the original pb will be
@@ -781,11 +720,11 @@ class Parsoid {
 	 * Convert an input document in a variety of formats (page bundle, etc)
 	 * to a "prepared and loaded" document suitable to be given to
 	 * Env::setupTopLevelDoc()
-	 * @param Document|PageBundle|DomPageBundle $topLevelDoc
+	 * @param Document|HtmlPageBundle|DomPageBundle $topLevelDoc
+	 * @param SiteConfig $siteConfig
 	 * @return Document
 	 */
-	private static function prepareAndLoadDocOrBundle( $topLevelDoc ): Document {
-		$options = [ 'markNew' => true, 'validateXMLNames' => true, ];
+	private static function prepareAndLoadDocOrBundle( $topLevelDoc, $siteConfig ): Document {
 		// Recognize a "single document" page bundle.
 		if (
 			$topLevelDoc instanceof Document &&
@@ -793,15 +732,15 @@ class Parsoid {
 		) {
 			$topLevelDoc = DomPageBundle::fromSingleDocument( $topLevelDoc );
 		}
-		// Convert a PageBundle (string html) to a DomPageBundle (DOM)
-		if ( $topLevelDoc instanceof PageBundle ) {
-			$topLevelDoc = DomPageBundle::fromPageBundle( $topLevelDoc );
+		// Convert a HtmlPageBundle (string html) to a DomPageBundle (DOM)
+		if ( $topLevelDoc instanceof HtmlPageBundle ) {
+			$topLevelDoc = DomPageBundle::fromHtmlPageBundle( $topLevelDoc );
 		}
 		// Use DomPageBundle::toDom() to efficiently apply and load
 		// (without necessarily having to add attributes to the DOM)
 		if ( $topLevelDoc instanceof DomPageBundle ) {
 			// Skip preparation and loading, it's already done.
-			return $topLevelDoc->toDom( true, $options );
+			return $topLevelDoc->toDom( siteConfig: $siteConfig );
 		}
 
 		// This is an unprepared/unloaded Document.
@@ -809,14 +748,15 @@ class Parsoid {
 			!DOMDataUtils::isPreparedAndLoaded( $topLevelDoc ),
 			"toplevelDoc should not be prepared and loaded already"
 		);
-		DOMDataUtils::prepareDoc( $topLevelDoc );
-		DOMDataUtils::visitAndLoadDataAttribs(
-			DOMCompat::getBody( $topLevelDoc ), $options
-		);
-		// Mark the document as loaded so we can try to catch errors which
-		// might try to reload this again later.
-		DOMDataUtils::getBag( $topLevelDoc )->loaded = true;
+		DOMDataUtils::prepareAndLoadDoc( $topLevelDoc, $siteConfig );
 		return $topLevelDoc;
 	}
 
+	/** Return appropriate HTTP headers for Parsoid output. */
+	private static function pageBundleHeaders( Env $env ): array {
+		return [
+			'content-language' => $env->htmlContentLanguageBcp47()->toBcp47Code(),
+			'vary' => $env->htmlVary(),
+		];
+	}
 }

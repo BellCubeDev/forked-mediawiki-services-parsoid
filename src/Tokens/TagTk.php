@@ -9,10 +9,7 @@ use Wikimedia\Parsoid\NodeData\DataParsoid;
 /**
  * HTML tag token
  */
-class TagTk extends Token {
-	/** @var string Name of the end tag */
-	private $name;
-
+class TagTk extends XMLTagTk {
 	/**
 	 * @param string $name
 	 * @param KV[] $attribs
@@ -34,20 +31,13 @@ class TagTk extends Token {
 		// No new non-primitive properties to clone.
 	}
 
-	public function getName(): string {
-		return $this->name;
-	}
-
-	/**
-	 * @inheritDoc
-	 */
-	public function jsonSerialize(): array {
-		return [
-			'type' => $this->getType(),
-			'name' => $this->name,
-			'attribs' => $this->attribs,
-			'dataParsoid' => $this->dataParsoid,
-			'dataMw' => $this->dataMw,
-		];
+	/** @inheritDoc */
+	public static function newFromJsonArray( array $json ) {
+		return new self(
+			$json['name'],
+			$json['attribs'] ?? [],
+			$json['dataParsoid'] ?? null,
+			$json['dataMw'] ?? null
+		);
 	}
 }

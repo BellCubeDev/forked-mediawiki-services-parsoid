@@ -1,5 +1,5 @@
 <?php
-// phpcs:disable Generic.Files.LineLength.TooLong
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Wt2Html\TreeBuilder;
 
@@ -27,7 +27,7 @@ class TreeBuilderStageTest extends \PHPUnit\Framework\TestCase {
 		);
 	}
 
-	public function provideTreeBuilder(): array {
+	public static function provideTreeBuilder(): array {
 		return [
 			[
 				[

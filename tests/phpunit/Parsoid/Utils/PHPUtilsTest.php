@@ -1,4 +1,5 @@
 <?php
+declare( strict_types = 1 );
 
 namespace Test\Parsoid\Utils;
 
@@ -18,7 +19,7 @@ class PHPUtilsTest extends TestCase {
 		$this->assertEquals( $expected, $actual );
 	}
 
-	public function provideReStrip() {
+	public static function provideReStrip() {
 		return [
 			[ '/abc/', null, 'abc' ], // easy case
 			[ ' /abc/mA', null, 'abc' ], // flags and leading whitespace
@@ -73,7 +74,7 @@ class PHPUtilsTest extends TestCase {
 		$this->assertEquals( $s1, $s3 );
 	}
 
-	public function provideSafeSubstr() {
+	public static function provideSafeSubstr() {
 		$cases = [
 			// Simple case
 			[ 'input' => 'abc', 'indices' => [
@@ -122,7 +123,7 @@ class PHPUtilsTest extends TestCase {
 		$this->assertTrue( $expectedOk );
 	}
 
-	public function provideAssertValidUTF8() {
+	public static function provideAssertValidUTF8() {
 		// Our UTF8 validity checker uses `//u` as an optimization, which
 		// relies on PHP's pcre extension to pass PCRE2_UTF and not
 		// PCRE2_NO_UTF_CHECK or PCRE2_MATCH_INVALID_UTF8 through to pcre,
@@ -216,4 +217,32 @@ class PHPUtilsTest extends TestCase {
 		$this->assertSame( [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 ], $b );
 	}
 
+	/**
+	 * @covers ::arrayEquals
+	 */
+	public function testArrayEquals() {
+		// case-insensitive element comparison function
+		$elemCmp = static fn ( string $a, string $b ) => strtolower( $a ) === strtolower( $b );
+		$this->assertTrue( PHPUtils::arrayEquals( null, null, $elemCmp ) );
+		$this->assertFalse( PHPUtils::arrayEquals( null, [ "a" ], $elemCmp ) );
+		$this->assertFalse( PHPUtils::arrayEquals( [ "2" ], null, $elemCmp ) );
+		$this->assertTrue( PHPUtils::arrayEquals( [ "a", "b" ], [ "a", "b" ], $elemCmp ) );
+		$this->assertFalse( PHPUtils::arrayEquals( [], [ "a", "b" ], $elemCmp ) );
+		$this->assertFalse( PHPUtils::arrayEquals( [ "a", "b" ], [ "b", "c" ], $elemCmp ) );
+		$this->assertTrue( PHPUtils::arrayEquals( [ "a", "b" ], [ "A", "b" ], $elemCmp ) );
+		// handle null values
+		$this->assertFalse( PHPUtils::arrayEquals( [ null, "b" ], [ "b" ], $elemCmp ) );
+		$this->assertTrue( PHPUtils::arrayEquals( [ null, "b" ], [ null, "b" ], $elemCmp ) );
+		// keyed maps
+		$this->assertTrue( PHPUtils::arrayEquals( [
+			"a" => "b", "c" => "d"
+		], [
+			"c" => "d", "a" => "b"
+		], $elemCmp ) );
+		$this->assertFalse( PHPUtils::arrayEquals( [
+			"a" => "b", "c" => "d"
+		], [
+			"a" => "b", "d" => "e"
+		], $elemCmp ) );
+	}
 }

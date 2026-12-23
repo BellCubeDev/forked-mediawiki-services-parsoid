@@ -6,6 +6,7 @@ namespace Wikimedia\Parsoid\Wikitext;
 use Wikimedia\Assert\Assert;
 use Wikimedia\Parsoid\Config\Env;
 use Wikimedia\Parsoid\Core\ContentModelHandler as IContentModelHandler;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\Core\DomPageBundle;
 use Wikimedia\Parsoid\Core\SelectiveUpdateData;
 use Wikimedia\Parsoid\DOM\Document;
@@ -15,8 +16,8 @@ use Wikimedia\Parsoid\Html2Wt\RemoveRedLinks;
 use Wikimedia\Parsoid\Html2Wt\SelectiveSerializer;
 use Wikimedia\Parsoid\Html2Wt\WikitextSerializer;
 use Wikimedia\Parsoid\Utils\ContentUtils;
-use Wikimedia\Parsoid\Utils\DOMCompat;
 use Wikimedia\Parsoid\Utils\DOMDataUtils;
+use Wikimedia\Parsoid\Utils\DOMTraverser;
 use Wikimedia\Parsoid\Utils\Timing;
 
 class ContentModelHandler extends IContentModelHandler {
@@ -38,7 +39,7 @@ class ContentModelHandler extends IContentModelHandler {
 	 * Bring DOM to expected canonical form
 	 */
 	private function canonicalizeDOM(
-		Env $env, Document $doc
+		Env $env, Document $doc, bool $isSelectiveUpdate
 	): void {
 		Assert::invariant(
 			DOMDataUtils::isPreparedAndLoaded( $doc ),
@@ -57,8 +58,14 @@ class ContentModelHandler extends IContentModelHandler {
 		// and other clients that might have stripped them.
 		ContentUtils::stripUnnecessaryWrappersAndSyntheticNodes( $body );
 
-		$redLinkRemover = new RemoveRedLinks( $this->env );
-		$redLinkRemover->run( $body );
+		if ( !$isSelectiveUpdate ) {
+			$redLinkRemover = new DOMTraverser(
+				traverseWithTplInfo: false,
+				applyToAttributeEmbeddedHTML: true,
+			);
+			$redLinkRemover->addHandler( 'a', [ RemoveRedLinks::class, 'handler' ] );
+			$redLinkRemover->traverse( $env->getSiteConfig(), $body, null );
+		}
 	}
 
 	/**
@@ -69,63 +76,72 @@ class ContentModelHandler extends IContentModelHandler {
 	 */
 	private function setupSelser(
 		ParsoidExtensionAPI $extApi, SelectiveUpdateData $selserData
-	) {
+	): void {
 		$env = $this->env;
-
-		// Why is it safe to use a reparsed dom for dom diff'ing?
-		// (Since that's the only use of `env.page.dom`)
-		//
-		// There are two types of non-determinism to discuss:
-		//
-		//   * The first is from parsoid generated ids.  At this point,
-		//     data-attributes have already been applied so there's no chance
-		//     that variability in the ids used to associate data-attributes
-		//     will lead to data being applied to the wrong nodes.
-		//
-		//     Further, although about ids will differ, they belong to the set
-		//     of ignorable attributes in the dom differ.
-		//
-		//   * Templates, and encapsulated content in general, are the second.
-		//     Since that content can change in between parses, the resulting
-		//     dom might not be the same.  However, because dom diffing on
-		//     on those regions only uses data-mw for comparision (which will
-		//     remain constant between parses), this also shouldn't be an
-		//     issue.
-		//
-		//     There is one caveat.  Because encapsulated content isn't
-		//     guaranteed to be "balanced", the template affected regions
-		//     may change between parses.  This should be rare.
-		//
-		// We therefore consider this safe since it won't corrupt the page
-		// and, at worst, mixed up diff'ing annotations can end up with an
-		// unfaithful serialization of the edit.
-		//
-		// However, in cases where original content is not returned by the
-		// client / RESTBase, selective serialization cannot proceed and
-		// we're forced to fallback to normalizing the entire page.  This has
-		// proved unacceptable to editors as is and, as we lean heavier on
-		// selser, will only get worse over time.
-		//
-		// So, we're forced to trade off the correctness for usability.
-		if ( $selserData->revHTML === null ) {
-			$env->log( "warn/html2wt", "Missing selserData->revHTML. Regenerating." );
-
-			// FIXME(T266838): Create a new Env for this parse?  Something is
-			// needed to avoid this rigmarole.
-			$topLevelDoc = $env->getTopLevelDoc();
-			$env->setupTopLevelDoc();
-			// This effectively parses $selserData->revText for us because
-			// $selserData->revText = $env->getPageconfig()->getPageMainContent()
-			$doc = $this->toDOM( $extApi );
-			$env->setupTopLevelDoc( $topLevelDoc );
-		} else {
-			$doc = ContentUtils::createAndLoadDocument(
-				$selserData->revHTML,
-				[ 'markNew' => true, 'validateXMLNames' => true, ]
+		if ( $selserData->revDOM !== null ) {
+			$doc = $selserData->revDOM;
+			Assert::invariant(
+				DOMDataUtils::isPreparedAndLoaded( $doc ),
+				"Expected the revision DOM to be prepared & loaded."
 			);
+		} else {
+			// Why is it safe to use a reparsed dom for dom diff'ing?
+			// (Since that's the only use of `env.page.dom`)
+			//
+			// There are two types of non-determinism to discuss:
+			//
+			//   * The first is from parsoid generated ids.  At this point,
+			//     data-attributes have already been applied so there's no chance
+			//     that variability in the ids used to associate data-attributes
+			//     will lead to data being applied to the wrong nodes.
+			//
+			//     Further, although about ids will differ, they belong to the set
+			//     of ignorable attributes in the dom differ.
+			//
+			//   * Templates, and encapsulated content in general, are the second.
+			//     Since that content can change in between parses, the resulting
+			//     dom might not be the same.  However, because dom diffing on
+			//     on those regions only uses data-mw for comparision (which will
+			//     remain constant between parses), this also shouldn't be an
+			//     issue.
+			//
+			//     There is one caveat.  Because encapsulated content isn't
+			//     guaranteed to be "balanced", the template affected regions
+			//     may change between parses.  This should be rare.
+			//
+			// We therefore consider this safe since it won't corrupt the page
+			// and, at worst, mixed up diff'ing annotations can end up with an
+			// unfaithful serialization of the edit.
+			//
+			// However, in cases where original content is not returned by the
+			// client / RESTBase, selective serialization cannot proceed and
+			// we're forced to fallback to normalizing the entire page.  This has
+			// proved unacceptable to editors as is and, as we lean heavier on
+			// selser, will only get worse over time.
+			//
+			// So, we're forced to trade off the correctness for usability.
+			if ( $selserData->revHTML === null ) {
+				$env->log( "warn/html2wt", "Missing selserData->revHTML. Regenerating." );
+
+				// FIXME(T266838): Create a new Env for this parse?  Something is
+				// needed to avoid this rigmarole.
+				$topLevelDoc = $env->getTopLevelDoc();
+				// This effectively parses $selserData->revText for us because
+				// $selserData->revText = $env->getPageconfig()->getPageMainContent()
+				$env->setupTopLevelDoc();
+				$doc = $this->toDOM( $extApi );
+
+				// Now set up doc again for html2wt
+				$env->setupTopLevelDoc( $topLevelDoc );
+				DOMDataUtils::getBag( $topLevelDoc )->serializeNewEmptyDp = false;
+			} else {
+				$doc = ContentUtils::createAndLoadDocument(
+					$selserData->revHTML, siteConfig: $env->getSiteConfig(),
+				);
+			}
 		}
 
-		$this->canonicalizeDOM( $env, $doc );
+		$this->canonicalizeDOM( $env, $doc, false );
 		$selserData->revDOM = $doc;
 	}
 
@@ -144,13 +160,16 @@ class ContentModelHandler extends IContentModelHandler {
 		// for indicators that use the same name key.
 		foreach ( $indicators as $meta ) {
 			$dmw = DOMDataUtils::getDataMw( $meta );
-			$name = $dmw->attrs->name;
+			$name = $dmw->getExtAttrib( 'name' );
 			$iData[$name] = $dmw->html;
+			unset( $dmw->html );
 		}
 
 		// set indicator metadata for unique keys
+		// (Note that this could easily be updated in the future to pass
+		// a DocumentFragment directly, instead of converting to a string.)
 		foreach ( $iData as $name => $html ) {
-			$extApi->getMetadata()->setIndicator( (string)$name, $html );
+			$extApi->getMetadata()->setIndicator( (string)$name, $extApi->domToHtml( $html, true ) );
 		}
 	}
 
@@ -164,19 +183,28 @@ class ContentModelHandler extends IContentModelHandler {
 		$pipelineFactory = $env->getPipelineFactory();
 
 		if ( $selectiveUpdateData ) {
-			$doc = ContentUtils::createAndLoadDocument(
-				$selectiveUpdateData->revHTML,
-				[
-					'markNew' => false, // !isSelectiveUpdate
-					'validateXMLNames' => true,
-				]
-			);
+			$doc = $selectiveUpdateData->revDOM;
+			if ( $doc === null ) {
+				$doc = ContentUtils::createAndLoadDocument(
+					$selectiveUpdateData->revHTML,
+					[ 'serializeNewEmptyDp' => true ], // isSelectiveUpdate
+					siteConfig: $env->getSiteConfig(),
+				);
+			} else {
+				Assert::invariant(
+					DOMDataUtils::isPreparedAndLoaded( $doc ),
+					"Expected the revision DOM to be prepared & loaded."
+				);
+				// The caller loaded this DOM, so set the flag that
+				// createAndLoadDocument() would have set.
+				DOMDataUtils::getBag( $doc )->serializeNewEmptyDp = true; // isSelectiveUpdate
+			}
 			Assert::invariant(
 				!DomPageBundle::isSingleDocument( $doc ),
 				"toplevelDoc should not be a single-document page bundle"
 			);
 			$env->setupTopLevelDoc( $doc );
-			$this->canonicalizeDOM( $env, $env->getTopLevelDoc() );
+			$this->canonicalizeDOM( $env, $env->getTopLevelDoc(), true );
 			$selectiveUpdateData->revDOM = $doc;
 			$doc = $pipelineFactory->selectiveDOMUpdate( $selectiveUpdateData );
 		} else {
@@ -218,7 +246,7 @@ class ContentModelHandler extends IContentModelHandler {
 
 		// Run any registered DOM preprocessors
 		foreach ( $siteConfig->getExtDOMProcessors() as $extName => $domProcs ) {
-			foreach ( $domProcs as $i => $classNameOrSpec ) {
+			foreach ( $domProcs as $classNameOrSpec ) {
 				$c = $siteConfig->getObjectFactory()->createObject( $classNameOrSpec, [
 					'allowClassName' => true,
 					'assertClass' => ExtDOMProcessor::class,
@@ -234,18 +262,18 @@ class ContentModelHandler extends IContentModelHandler {
 	 * @inheritDoc
 	 */
 	public function fromDOM(
-		ParsoidExtensionAPI $extApi, ?SelectiveUpdateData $selserData = null
+		ParsoidExtensionAPI $extApi, ?SelectiveUpdateData $selectiveUpdateData = null
 	): string {
 		$env = $this->env;
 		$siteConfig = $env->getSiteConfig();
 		$setupTiming = Timing::start( $siteConfig );
 
-		$this->canonicalizeDOM( $env, $env->getTopLevelDoc() );
+		$this->canonicalizeDOM( $env, $env->getTopLevelDoc(), false );
 
-		$serializerOpts = [ 'selserData' => $selserData ];
-		if ( $selserData ) {
+		$serializerOpts = [ 'selserData' => $selectiveUpdateData ];
+		if ( $selectiveUpdateData ) {
 			$serializer = new SelectiveSerializer( $env, $serializerOpts );
-			$this->setupSelser( $extApi, $selserData );
+			$this->setupSelser( $extApi, $selectiveUpdateData );
 			$wtsType = 'selser';
 		} else {
 			// Fallback

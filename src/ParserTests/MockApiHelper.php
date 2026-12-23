@@ -44,6 +44,13 @@ class MockApiHelper extends ApiHelper {
 			'bits' => 8,
 			'mime' => 'image/jpeg'
 		],
+		'File_%26_file.jpg' => [
+			'size' => 7881,
+			'width' => 1941,
+			'height' => 220,
+			'bits' => 8,
+			'mime' => 'image/jpeg'
+		],
 		'Thumb.png' => [
 			'size' => 22589,
 			'width' => 135,
@@ -122,6 +129,13 @@ class MockApiHelper extends ApiHelper {
 			'size' => 7881,
 			'width' => 1941,
 			'height' => 220,
+			'bits' => 8,
+			'mime' => 'image/jpeg'
+		],
+		'Tall.jpg' => [
+			'size' => 8888,
+			'width' => 400,
+			'height' => 600,
 			'bits' => 8,
 			'mime' => 'image/jpeg'
 		],
@@ -420,6 +434,7 @@ class MockApiHelper extends ApiHelper {
 		'Image:Foobar.jpg' => 'Foobar.jpg',
 		'Datei:Foobar.jpg' => 'Foobar.jpg',
 		'File:Foobar.jpg' => 'Foobar.jpg',
+		'File:File_&_file.jpg' => 'File_%26_file.jpg',
 		'Archivo:Foobar.jpg' => 'Foobar.jpg',
 		'Mynd:Foobar.jpg' => 'Foobar.jpg',
 		"Датотека:Foobar.jpg" => 'Foobar.jpg',
@@ -436,12 +451,17 @@ class MockApiHelper extends ApiHelper {
 		'File:Audio.oga' => 'Audio.oga',
 		'File:Bad.jpg' => 'Bad.jpg',
 		'File:Hi-ho.jpg' => 'Hi-ho.jpg',
+		'File:Tall.jpg' => 'Tall.jpg',
 	];
 
 	private const PNAMES = [
 		'Image:Foobar.jpg' => 'File:Foobar.jpg',
 		'Image:Foobar.svg' => 'File:Foobar.svg',
 		'Image:Thumb.png' => 'File:Thumb.png'
+	];
+
+	private const ENAMES = [
+		'File:File_&_file.jpg' => 'File_&_file.jpg',
 	];
 
 	// FIXME: Get this info from pagelanguage of a revision for these pages
@@ -508,11 +528,15 @@ class MockApiHelper extends ApiHelper {
 	/** @var callable(string):string A helper to normalize titles. */
 	private $normalizeTitle = null;
 
+	/**
+	 * @param ?string $prefix
+	 * @param ?callable(string):string $normalizeTitleFunc
+	 */
 	public function __construct( ?string $prefix = null, ?callable $normalizeTitleFunc = null ) {
 		$this->prefix = $prefix ?? $this->prefix;
 		$this->normalizeTitle = $normalizeTitleFunc ??
 			// poor man's normalization
-			( static fn ( $t ) => str_replace( ' ', '_', $t ) );
+			( static fn ( string $t ): string => str_replace( ' ', '_', $t ) );
 	}
 
 	/**
@@ -526,14 +550,15 @@ class MockApiHelper extends ApiHelper {
 	/**
 	 * Register an article defined in parsertests so that we can return
 	 * the proper known/missing information about that title.
+	 *
 	 * @param string $key The normalized title of the article
 	 * @param Article $article The contents of the article
-	 * @return callable
+	 * @return callable():void
 	 */
 	public function addArticle( string $key, Article $article ): callable {
 		$oldVal = $this->articleCache[$key] ?? null;
 		$this->articleCache[$key] = $article;
-		return function () use ( $key, $oldVal ) {
+		return function () use ( $key, $oldVal ): void {
 			$this->articleCache[$key] = $oldVal;
 		};
 	}
@@ -569,12 +594,13 @@ class MockApiHelper extends ApiHelper {
 	 * Image scaling computation helper.
 	 *
 	 * Linker.php in core calls File::transform(...) for each dimension (1x,
-	 * 1.5x, 2x) which then scales the image dimensions, using round/ceil/floor
+	 * 2x) which then scales the image dimensions, using round/ceil/floor
 	 * as appropriate to yield integer dimensions.  Note that the results
 	 * may be unintuitive due to the conversion to integer: eg, a 442px width
 	 * image may become 883px in 2x mode.  Resist the temptation to "optimize"
 	 * this by computing the transformed size once and then scaling that;
 	 * always scale the input dimensions instead.
+	 *
 	 * @see ImageHandler::normaliseParams, MediaHandler::fitBoxWidth,
 	 * File::scaleHeight, etc, in core.
 	 *
@@ -586,7 +612,11 @@ class MockApiHelper extends ApiHelper {
 	 * @param int|float|null &$twidth Thumbnail width (inout parameter)
 	 * @param int|float|null &$theight Thumbnail height (inout parameter)
 	 */
-	public static function transformHelper( $width, $height, &$twidth, &$theight ) {
+	public static function transformHelper( $width, $height, &$twidth, &$theight ): void {
+		if ( $width === 0 || $height === 0 ) {
+			$width = $twidth;
+			$height = $theight;
+		}
 		if ( $theight === null ) {
 			// File::scaleHeight in PHP
 			$theight = round( $height * $twidth / $width );
@@ -627,13 +657,14 @@ class MockApiHelper extends ApiHelper {
 	): ?array {
 		$normPageName = self::PNAMES[$filename] ?? $filename;
 		$normFileName = self::FNAMES[$filename] ?? $filename;
+		$encodedFileName = self::ENAMES[$filename] ?? $normFileName;
 		$props = self::FILE_PROPS[$normFileName] ?? null;
 		if ( $props === null ) {
 			// We don't have info for this file
 			return null;
 		}
 
-		$md5 = md5( $normFileName );
+		$md5 = md5( $encodedFileName );
 		$md5prefix = $md5[0] . '/' . $md5[0] . $md5[1] . '/';
 		$baseurl = self::IMAGE_BASE_URL . '/' . $md5prefix . $normFileName;
 		$height = $props['height'];
@@ -722,10 +753,12 @@ class MockApiHelper extends ApiHelper {
 				$turl .= '-';
 				if ( $mediatype === 'VIDEO' ) {
 					// Hack in a 'seek' option, if provided (T258767)
-					if ( str_starts_with( $extraParam ?? '', 'seek' ) ) {
-						$turl .= $props['extraParams'][$extraParam] ?? '';
+					$seek = str_starts_with( $extraParam ?? '', 'seek' )
+						? ( $props['extraParams'][$extraParam] ?? '' )
+						: '';
+					if ( $seek !== '' ) {
+						$turl .= $seek . '-';
 					}
-					$turl .= '-';
 				}
 				$turl .= $normFileName;
 				switch ( $mediatype ) {
@@ -749,7 +782,7 @@ class MockApiHelper extends ApiHelper {
 			$info['thumburl'] = $turl;
 			// src set info; added to core API result as part of T226683
 			// See Linker.php::processResponsiveImages() in core
-			foreach ( [ 1.5, 2 ] as $scale ) {
+			foreach ( [ 2 ] as $scale ) {
 				$stwidth = $stheight = null;
 				if ( $origThumbWidth !== null ) {
 					$stwidth = round( $origThumbWidth * $scale );
@@ -784,6 +817,16 @@ class MockApiHelper extends ApiHelper {
 			}
 		}
 
+		if ( !( $mediatype === 'AUDIO' || $mediatype === 'VIDEO' ) ) {
+			$info['thumbattribs'] = [
+				// Just to preserve the order these are set in the core array
+				'src' => '',
+				'decoding' => 'async',
+				// Configured with $wgNativeImageLazyLoading but the default is true
+				'loading' => 'lazy',
+			];
+		}
+
 		if ( isset( $props['derivatives'] ) ) {
 			$info['derivatives'] = [
 				[
@@ -800,6 +843,7 @@ class MockApiHelper extends ApiHelper {
 						$normFileName . '.' . $derivative['transcodekey'],
 					'type' => $derivative['type'],
 					'transcodekey' => $derivative['transcodekey'],
+					// @phan-suppress-next-line PhanTypeInvalidDimOffset
 					'width' => strval( $derivative['width'] ),
 					'height' => strval( $derivative['height'] ),
 				];
@@ -818,6 +862,7 @@ class MockApiHelper extends ApiHelper {
 		'magiclink-tracking-isbn' => 'Pages using ISBN magic links',
 		'magiclink-tracking-pmid' => 'Pages using PMID magic links',
 		'hidden-category-category' => 'Hidden categories',
+		'media-limit-reached' => 'Pages where media limit was reached',
 	];
 
 	private function processQuery( array $params ): array {
@@ -894,9 +939,22 @@ class MockApiHelper extends ApiHelper {
 				$normalizeTitle = $this->normalizeTitle;
 				$key = $normalizeTitle( $t );
 				$definedInPt = isset( $this->articleCache[$key] );
-				if ( in_array( $t, self::MISSING_TITLES, true ) ||
-					 !$definedInPt ) {
+				$explicitlyMissing = in_array(
+					$t,
+					self::MISSING_TITLES,
+					true
+				);
+
+				// A file can be known through the file repository even when
+				// there is no local file-description page.
+				$fileName = self::FNAMES[$key] ?? null;
+				$knownFile = $fileName !== null &&
+					isset( self::FILE_PROPS[$fileName] );
+				if ( $explicitlyMissing || !$definedInPt ) {
 					$props['missing'] = true;
+				}
+				if ( !$explicitlyMissing && !$definedInPt && $knownFile ) {
+					$props['known'] = true;
 				}
 				if ( in_array( $t, self::SPECIAL_TITLES, true ) ) {
 					$props['special'] = true;
@@ -918,7 +976,7 @@ class MockApiHelper extends ApiHelper {
 		if ( ( $params['prop'] ?? null ) === 'imageinfo' ) {
 			$response = [ 'query' => [] ];
 			$filename = $params['titles']; // assumes this is a single file
-			$tonum = static function ( $x ) {
+			$tonum = static function ( $x ): ?int {
 				return $x ? (int)$x : null;
 			};
 			$ii = self::imageInfo(
@@ -972,42 +1030,33 @@ class MockApiHelper extends ApiHelper {
 			return [ 'text' => preg_replace( '/\{\{subst:1x\|([^}]+)\}\}/', '$1', $text, 1 ) ];
 		}
 
-		$res = null;
 		// Render to html the contents of known extension tags
 		// These are the only known extensions (besides native extensions)
 		// used in parser tests currently. This would need to be updated
 		// as more templates are added OR we need to rely on true parsing.
 		preg_match( '#<([A-Za-z][^\t\n\v />\0]*)#', $text, $match );
-		switch ( $match[1] ?? '' ) {
+		$res = match ( $match[1] ?? '' ) {
 			// FIXME: this isn't really used by the mocha tests
 			// since some mocha tests hit the production db, but
 			// when we fix that, they should go through this.
-			case 'templatestyles':
-				$res = "<style data-mw-deduplicate='TemplateStyles:r123456'>small { font-size: 120% } big { font-size: 80% }</style>"; // Silliness
-				break;
+			'templatestyles' => "<style data-mw-deduplicate='TemplateStyles:r123456'>small { font-size: 120% } big { font-size: 80% }</style>",
+			'translate' => $text,
+			'indicator',
+			'section' => '',
+			default => throw new Error( 'Unhandled extension type encountered in: ' . $text )
+		};
 
-			case 'translate':
-				$res = $text;
-				break;
-
-			case 'indicator':
-			case 'section':
-				$res = "";
-				break;
-
-			default:
-				throw new Error( 'Unhandled extension type encountered in: ' . $text );
-		}
-
-		$parse = [
+		return [ 'parse' => [
 			'text' => $res,
 			'categories' => [],
 			'modules' => [],
 			'modulestyles' => []
-		];
-		return [ 'parse' => $parse ];
+		] ];
 	}
 
+	/**
+	 * @return ?array{wikitext: string}
+	 */
 	private function preProcess(
 		string $title, string $text, ?int $revid
 	): ?array {

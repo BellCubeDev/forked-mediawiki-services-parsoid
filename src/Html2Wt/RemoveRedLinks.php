@@ -3,28 +3,21 @@ declare( strict_types = 1 );
 
 namespace Wikimedia\Parsoid\Html2Wt;
 
-use Wikimedia\Parsoid\Config\Env;
+use Wikimedia\Parsoid\Core\DOMCompat;
 use Wikimedia\Parsoid\DOM\Element;
 use Wikimedia\Parsoid\DOM\Node;
-use Wikimedia\Parsoid\Utils\DOMCompat;
+use Wikimedia\Parsoid\Utils\DOMUtils;
 use Wikimedia\Parsoid\Utils\UrlUtils;
 
 class RemoveRedLinks {
-
-	private Env $env;
-
-	public function __construct( Env $env ) {
-		$this->env = $env;
-	}
-
 	/**
 	 * Remove redlinks from a document
-	 * @param Element $root
 	 */
-	public function run( Node $root ): void {
-		'@phan-var Element|DocumentFragment $root';  // @var Element|DocumentFragment $root
-		$wikilinks = DOMCompat::querySelectorAll( $root, 'a[rel~="mw:WikiLink"].new' );
-		foreach ( $wikilinks as $a ) {
+	public static function handler( Node $a ): bool {
+		'@phan-var Element $a';
+		if ( DOMUtils::matchRel( $a, '#mw:WikiLink#' ) &&
+			DOMCompat::getClassList( $a )->contains( 'new' )
+		) {
 			$href = DOMCompat::getAttribute( $a, 'href' );
 			$qmPos = strpos( $href ?? '', '?' );
 			if ( $qmPos !== false ) {
@@ -44,7 +37,6 @@ class RemoveRedLinks {
 					// believe that the order of the parameters should not be modified here.
 					// There is however no guarantee whatsoever in the documentation or spec
 					// of these methods.
-					$newQueryParams = http_build_query( $queryElts );
 
 					if ( count( $queryElts ) === 0 ) {
 						// avoids the insertion of ? on empty query string
@@ -57,5 +49,7 @@ class RemoveRedLinks {
 				$a->setAttribute( 'href', $href );
 			}
 		}
+
+		return true;
 	}
 }

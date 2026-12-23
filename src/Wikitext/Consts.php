@@ -11,12 +11,12 @@ class Consts {
 	public static array $WikitextTagsWithTrimmableWS;
 	public static array $HTMLTagsRequiringSOLContext;
 	public static array $WTQuoteTags;
-	public static array $SolSpaceSensitiveTags;
 	public static array $HTML;
 	public static array $WTTagsWithNoClosingTags;
 	public static array $Output;
 	public static array $WtTagWidths;
 	public static array $ZeroWidthWikitextTags;
+	/** @var array<string,string> */
 	public static array $LCFlagMap;
 	public static array $LCNameMap;
 	public static array $blockElems;
@@ -26,7 +26,7 @@ class Consts {
 	public static array $wikitextBlockElems;
 	public static string $strippedUrlCharacters;
 
-	public static function init() {
+	public static function init(): void {
 		/*
 		 * Valid media options:
 		 * - Prefix options are of the form "alt=foo"
@@ -100,7 +100,11 @@ class Consts {
 				'i', 'ins',
 				'kbd',
 				'li',
+				# Link and meta are conditionally allowed.
+				# See \Wikimedia\Parsoid\Core\Sanitizer::escapeLiteralHTMLTag
+				'link',
 				'mark',
+				'meta',
 				'ol',
 				'p', 'pre',
 				'q',
@@ -206,12 +210,14 @@ class Consts {
 
 			/**
 			 * From \\MediaWiki\Tidy\RemexCompatMunger::$onlyInlineElements
+			 *
 			 */
 			'OnlyInlineElements' => PHPUtils::makeSet( [
 				'a', 'abbr', 'acronym', 'applet', 'audio', 'b', 'basefont', 'bdi', 'bdo',
 				'big', 'br', 'button', 'cite', 'code', 'data', 'del', 'dfn', 'em',
 				'font', 'i', 'iframe', 'img', 'input', 'ins', 'kbd', 'label',
-				'legend', 'map', 'mark', 'object', 'param', 'q', 'rb', 'rbc', 'rp',
+				'legend', 'map', 'mark', 'math', /* Bug: T429711 */ 'default:math',
+				'object', 'param', 'q', 'rb', 'rbc', 'rp',
 				'rt', 'rtc', 'ruby', 's', 'samp', 'select', 'small', 'source', 'span',
 				'strike', 'strong', 'sub', 'sup', 'textarea', 'time', 'track', 'tt', 'u',
 				'var', 'video', 'wbr'
@@ -265,7 +271,7 @@ class Consts {
 
 		self::$Output = [
 			'FlaggedEmptyElts' => PHPUtils::makeSet( [
-				'li', 'tr', 'p',
+				'li', 'tbody', 'tr', 'p',
 			] ),
 		];
 
@@ -299,6 +305,7 @@ class Consts {
 			"tr" => [ null, 0 ],
 			"td" => [ null, 0 ],
 			"th" => [ null, 0 ],
+			"caption" => [ null, 0 ],
 			"b" => [ 3, 3 ],
 			"i" => [ 2, 2 ],
 			"br" => [ 0, 0 ],
